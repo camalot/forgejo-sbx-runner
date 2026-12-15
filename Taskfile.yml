@@ -99,30 +99,27 @@ tasks:
       - go mod tidy -diff
 
   lint:
-    desc: 'CI job "lint": golangci-lint'
-    deps:
-      - tools:golangci
-    cmds:
-      - golangci-lint run ./...
-
-  lint-linux:
-    desc: Run golangci-lint with Linux build selection (matches Ubuntu CI from Windows)
+    desc: 'CI job "lint": golangci-lint (windows target, matches CI cross-lint from ubuntu)'
     deps:
       - tools:golangci
     env:
-      GOOS: linux
+      GOOS: windows
     cmds:
       - golangci-lint run ./...
 
   vet:
-    desc: 'CI job "vet-and-vuln": go vet'
+    desc: 'CI job "vet-and-vuln": go vet (windows target)'
+    env:
+      GOOS: windows
     cmds:
       - go vet ./...
 
   vuln:
-    desc: 'CI job "vet-and-vuln": govulncheck'
+    desc: 'CI job "vet-and-vuln": govulncheck (windows target)'
     deps:
       - tools:govulncheck
+    env:
+      GOOS: windows
     cmds:
       - govulncheck ./...
 

@@ -40,9 +40,12 @@ jobs:
           go-version-file: go.mod
       - name: Verify module metadata is tidy
         run: go mod tidy -diff
+      # The binary only targets Windows (Windows Sandbox), so lint the windows build from ubuntu.
       - uses: golangci/golangci-lint-action@v9
         with:
           version: latest
+        env:
+          GOOS: windows
 
   vet-and-vuln:
     permissions:
@@ -55,17 +58,20 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      # GOOS=windows is scoped to the steps that analyse the code; installing govulncheck must stay native.
       - run: go vet ./...
+        env:
+          GOOS: windows
       - run: go install golang.org/x/vuln/cmd/govulncheck@latest
       - run: govulncheck ./...
+        env:
+          GOOS: windows
 
+  # Tests run on Windows only: the runner targets Windows hosts exclusively.
   test:
     permissions:
       contents: read
-    strategy:
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
@@ -77,7 +83,7 @@ jobs:
       - run: go test ./... -coverprofile=coverage.out
       - uses: actions/upload-artifact@v7
         with:
-          name: coverage-${{ matrix.os }}
+          name: coverage
           path: coverage.out
 
   build-snapshot:

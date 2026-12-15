@@ -11,7 +11,7 @@
 - `go build ./...` and `go test ./... -coverprofile=coverage.out` (or `task test`).
 - `task fmt:check`, `task lint`, `task vet`, `task tidy:check` are the routine CI subset; `task ci` runs everything.
 - `task build-snapshot` runs GoReleaser; `task release:dry-run` renders the scoop manifest into `dist/`.
-- OS-specific code uses Go filename suffixes (`*_windows.go`, `*_other.go`); CI tests on Windows and Ubuntu.
+- Windows is the only supported target (Windows Sandbox). Linux CI jobs cross-compile/lint/vet with `GOOS=windows`; tests run on `windows-latest`. Other sandbox backends (OpenSandbox, Docker Sandbox) are out of scope for now.
 
 ## Expectations
 
