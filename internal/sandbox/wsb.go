@@ -48,7 +48,10 @@ type WSB struct {
 	stopInterval  time.Duration
 }
 
-var _ Driver = (*WSB)(nil)
+var (
+	_ Driver = (*WSB)(nil)
+	_ Lister = (*WSB)(nil)
+)
 
 // NewWSB returns a Driver backed by wsb.exe.
 func NewWSB(opt WSBOptions) *WSB {
@@ -142,6 +145,19 @@ func (d *WSB) list(ctx context.Context) ([]string, error) {
 		ids = append(ids, e.ID)
 	}
 	return ids, nil
+}
+
+// List implements Lister.
+func (d *WSB) List(ctx context.Context) ([]Handle, error) {
+	ids, err := d.list(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Handle, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, Handle{ID: id})
+	}
+	return out, nil
 }
 
 // Preflight checks that wsb.exe runs and that no sandbox is already running.

@@ -92,6 +92,8 @@ func newForgejoClient(cfg config.Config, token string) (*forgejo.Client, error) 
 		Repo:     cfg.Forgejo.Repo,
 		Token:    token,
 		Name:     cfg.Forgejo.Name,
+		Labels:   cfg.Forgejo.Labels,
+		Version:  appName + "/" + version,
 	})
 }
 

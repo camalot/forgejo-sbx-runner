@@ -300,7 +300,7 @@ func TestPrepareFailureLeavesNothingBehind(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err := env.mgr.Prepare(context.Background(), testRunner)
-		if err == nil || !strings.Contains(err.Error(), "provision-tools") || !strings.Contains(err.Error(), "git") {
+		if err == nil || !strings.Contains(err.Error(), "tools sync") || !strings.Contains(err.Error(), "git") {
 			t.Fatalf("err = %v", err)
 		}
 		if _, statErr := os.Stat(env.cfg.RunsDir()); statErr == nil {

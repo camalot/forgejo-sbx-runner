@@ -11,14 +11,15 @@ Not every step in this guide is available yet. The status of each command:
 | Command | Status | Used in |
 | --- | --- | --- |
 | `sbx-runner config init` | available | step 7 |
-| `sbx-runner provision-tools` | available | step 8 |
+| `sbx-runner tools init`, `edit`, `path`, `list`, `sync`, `update`, `diff` | available (`provision-tools` is the old name of `tools sync`) | step 8 |
 | `sbx-runner register` | available | step 9 |
-| `sbx-runner run` | **not built yet** | step 10 |
-| `sbx-runner install-task` | **not built yet** | step 10 |
-| `sbx-runner doctor` | **not built yet** | step 11 |
+| `sbx-runner run` | available, **not yet tested on a real host** | step 10 |
+| `sbx-runner cleanup` | available | step 10 |
+| `sbx-runner doctor` | available | step 11 |
+| `sbx-runner schedule`, `service` | **not built yet** (planned: DESIGN.md §15) | step 10 |
 
-Steps 1–9 can be completed and verified now. Steps 10 and 11 describe the
-planned behaviour, and this guide will be updated when they exist.
+Steps 1–9 and 11 can be completed and verified now. In step 10 you can start the
+runner by hand with `run`; installing it as a Scheduled Task is still manual.
 
 ## Before you start
 
@@ -103,8 +104,7 @@ $password = Read-Host -AsSecureString "Password for sbx-runner"
 New-LocalUser -Name sbx-runner -Password $password -PasswordNeverExpires -Description "sbx-runner service account"
 ```
 
-Keep the password somewhere safe. The planned Scheduled Task will store it
-(step 10).
+Keep the password somewhere safe. The Scheduled Task will store it (step 10).
 
 The rights `wsb.exe` needs to run for a non-interactive account are not yet
 verified (the design's spike 2). Check that the account can use `wsb` in step 6.
@@ -226,33 +226,49 @@ between accounts.
 ### 8. Provision the tools
 
 Each sandbox starts from a clean Windows image. Everything a job needs must be
-listed in `tools.yml`. At minimum, the guest needs:
+listed in `tools.yml`. sbx-runner ships a default list, pinned to checked
+versions and hashes:
 
-- `forgejo-runner.exe`, pinned to one version. Use the release you have
-  checked, not "latest". The existing setup takes it from
-  `Crown0815/Forgejo-runner-windows-builder`.
-- `git`, for checkouts.
-- `pwsh` (PowerShell 7).
-- Node LTS, needed by JavaScript actions such as `actions/checkout`.
+| Tool | From | Why |
+| --- | --- | --- |
+| `forgejo-runner` | xget, `Crown0815/Forgejo-runner-windows-builder` | the runner itself |
+| `git` | winget, `Git.Git` | checkouts |
+| `node` | nodejs.org zip (pinned URL and hash) | JavaScript actions such as `actions/checkout` |
+| `yq` | winget, `MikeFarah.yq` | YAML processing |
+| `jq` | xget, `jqlang/jq` | JSON processing |
 
-For each tool, get the file, check its publisher's SHA-256 checksum, and
-compute the hash yourself:
+Write the defaults, look at them, and add anything else your workflows need:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\forgejo-runner-windows-amd64.exe
+sbx-runner --config C:\ProgramData\sbx-runner\sbx-runner.yml tools init
+sbx-runner --config C:\ProgramData\sbx-runner\sbx-runner.yml tools edit
 ```
 
-Write `C:\ProgramData\sbx-runner\tools.yml` with one entry per tool. The format,
-kinds and profiles are in [tools.md](tools.md). Then download and verify them
-into the cache, as `sbx-runner`:
+`tools init` refuses to overwrite an existing file (`--force` does). `tools edit`
+opens the file in `$VISUAL`, `$EDITOR` or notepad and validates it when you
+close it. `tools path` prints where the file is.
+
+Then download and verify the tools into the cache, as `sbx-runner`. This runs
+`winget` and `xget` on the host (the guest needs neither). winget comes with
+Windows 11. xget needs no installation: on first use sbx-runner downloads the
+xget release it is pinned to into `<data_dir>\bin`, checks its SHA-256 before
+extracting it, and checks it again before every use. A host that cannot reach
+GitHub can point `SBX_RUNNER_XGET` at an xget executable it trusts instead.
+`doctor` reports both.
 
 ```powershell
-sbx-runner --config C:\ProgramData\sbx-runner\sbx-runner.yml provision-tools
+sbx-runner --config C:\ProgramData\sbx-runner\sbx-runner.yml tools sync
 ```
 
 Run it again whenever you change `tools.yml`. Files that already match their
 hash are not downloaded again. A hash mismatch stops the command and leaves
-nothing in the cache for that tool.
+nothing in the cache for that tool. `tools list` shows what is cached.
+
+To move to newer versions later, `tools update` looks up the newest version of
+each winget and xget tool, downloads it to compute the hash, shows the change
+and, after you confirm, re-pins `tools.yml`. After upgrading sbx-runner itself,
+`tools diff` shows how your file differs from the defaults of the new release.
+The format, kinds, profiles and the update rules are in [tools.md](tools.md).
 
 ### 9. Register the token
 
@@ -291,34 +307,84 @@ If the message says a runner was left behind, it gives the runner's id. Delete
 that runner in Forgejo's Actions runner settings for your scope (repository,
 organization, or site administration).
 
-### 10. Install the service (planned)
+### 10. Run the runner
 
-Not built yet. The planned design is:
+Start it by hand first, as `sbx-runner`, to confirm the loop works:
 
-- `sbx-runner install-task` creates a Scheduled Task that starts `sbx-runner
-  run` at boot, 30 seconds after startup, as `sbx-runner`.
-- The task is set to run whether or not the user is logged on. It stores the
-  password from step 4, so do not choose "Do not store password".
-- The task does not start a second instance while one is running, and it has no
-  three-day time limit.
+```powershell
+sbx-runner run
+```
 
-Until these exist, `sbx-runner run` cannot be used, so the host will not pick
-up jobs.
+It creates one ephemeral runner in Forgejo per job, boots a sandbox for it, and
+destroys the sandbox afterwards. Before it starts, `run` checks the config file, the stored API
+token (it also asks Forgejo to accept it) and `tools.yml`: it says which command to run when the
+config or token is missing or rejected, and writes the default `tools.yml` when there is none. It
+does not download tools; run `tools sync` for that. It logs to standard error (`--log-level debug`
+for more) and stops cleanly on Ctrl+C, after tearing down the current sandbox.
 
-### 11. Check the host (planned)
+What you will see, per cycle:
 
-Not built yet. `sbx-runner doctor` is planned to check the Windows build and
-edition, the feature, virtualization, `wsb` access for the service account, a
-readiness test of the sandbox, the tool cache, Forgejo reachability and version,
-and free disk space.
+- `registered ephemeral runner`, `booting sandbox`, `sandbox ready`: the stages.
+- `guest source=bootstrap line=...`: the sandbox's own progress as it installs
+  each tool, and `guest source=runner line=...`: the forgejo-runner's output.
+- `still waiting for a job` (or `still running a job`) every 30 seconds, with the
+  last guest line, so a quiet period is distinguishable from a stuck one.
+- `job picked up`, then `cycle finished` when the sandbox is gone.
+
+Check which other runners carry the same label. If an older, non-sandboxed
+runner also has `windows-latest`, Forgejo can send a job to it instead of the
+sandbox. Give the sandboxed runner its own label in `forgejo.labels` while you
+test, or take the label off the old runner.
+
+The runner appears in Forgejo with its labels as soon as it is registered, but
+nothing polls for jobs until the tools are installed and the runner has started
+inside the sandbox. With the default tools that is a couple of minutes, mostly
+Node's MSI installer; a job queued in that time waits for it.
+
+At startup `run` stops any sandbox left over from a crash and deletes leftover
+run directories. Windows Sandbox allows one instance per host, so this includes a
+sandbox someone started by hand. Pass `--no-cleanup` to make `run` refuse
+instead. Run `sbx-runner cleanup` (add `--dry-run` to preview) to do the same
+without starting the loop; do not run it while `run` is active.
+
+`sbx-runner schedule` and `sbx-runner service` are planned (DESIGN.md §15) but not built. Until then, create the Scheduled
+Task yourself, with the settings from the design (DESIGN.md §14, F3):
+
+- Run as `sbx-runner`, whether or not the user is logged on, with the stored
+  password (do not choose "Do not store password").
+- Trigger: at startup, delayed by 30 seconds.
+- Action: `sbx-runner.exe run`.
+- Untick "Stop the task if it runs longer than 3 days", and set "If the task is
+  already running" to "Do not start a new instance".
+
+Running unattended as a task has **not been verified** (the design's spike 1).
+
+### 11. Check the host
+
+```powershell
+sbx-runner doctor
+```
+
+It checks the Windows edition and build, virtualization, the Windows Sandbox
+feature, `wsb.exe`, the stored API token, Forgejo access and version, the tool
+cache, and free disk space. Each line is `OK`, `WARN` or `FAIL`, with what to do
+about it, and the exit code is non-zero if anything fails. Notes:
+
+- The feature check needs an elevated prompt; without one it warns.
+- The Forgejo check creates and deletes one throwaway runner, as `register` does.
+- A running sandbox is a warning, which is expected while `run` is active.
+- `sbx-runner doctor --smoke` also boots a real sandbox, runs a command in it as
+  SYSTEM and stops it. Use it as `sbx-runner`, with no other sandbox running; it
+  is the way to find first-run setup problems (DESIGN.md §14, F2).
 
 ## Permissions to check
 
 sbx-runner restricts the folders it creates itself:
 
 - `credentials\` allows only the account that ran `register` and SYSTEM.
-- `toolcache\` allows only the account that ran `provision-tools` and SYSTEM
+- `toolcache\` allows only the account that ran `tools sync` and SYSTEM
   (read-only for SYSTEM).
+- `bin\` (the pinned xget) has the same restriction as `toolcache\`.
 - Each run directory under `runs\` allows only the same account and SYSTEM.
 
 `C:\ProgramData\sbx-runner` itself is not restricted yet. Restrict it by hand
@@ -345,10 +411,12 @@ administrator in the guest.
 | `Forgejo ... is too old` | Forgejo is older than version 15 | upgrade Forgejo to 15 or newer |
 | `verify the API token` (401 or 403) | the token lacks permission at this scope | create a token with the needed permissions (step 5) |
 | `left behind` | the test runner was created but not deleted | delete the runner id shown in the message (step 9) |
-| `not in the tool cache` | `provision-tools` has not run for that tool | run `provision-tools` (step 8) |
+| `not in the tool cache` | `tools sync` has not run for that tool | run `tools sync` (step 8) |
+| `winget is not installed` | a winget tool needs `tools sync` or `tools update` on this host | install App Installer from the Microsoft Store, or use a `source:` URL for that tool |
+| `install xget ...` fails | no route to GitHub, or the download does not match the pinned hash | fix network access, or set `SBX_RUNNER_XGET` to an xget you trust |
 | `sha256 mismatch` | the file differs from the hash in `tools.yml` | re-download from the publisher, check the checksum, and correct the hash |
 | `0x80070002` when starting the sandbox | a mapped folder does not exist | create the folder, or remove the mapping |
-| `CO_E_APPSINGLEUSE` (exit 246) | another sandbox is running | stop it with `wsb list --raw` and `wsb stop --id <id>` |
+| `CO_E_APPSINGLEUSE` (exit 246) | another sandbox is running | run `sbx-runner cleanup` (or `wsb list --raw` and `wsb stop --id <id>`) |
 | `restricted is not implemented` | `sandbox.network: restricted` is set | set `sandbox.network: nat` |
 
 ## Checklist
@@ -360,7 +428,8 @@ administrator in the guest.
 - [ ] Forgejo API token created at the chosen scope (step 5)
 - [ ] `wsb list --raw` works as `sbx-runner` (step 6)
 - [ ] `sbx-runner.yml` created and reviewed (step 7)
-- [ ] `tools.yml` written, and `provision-tools` succeeds (step 8)
+- [ ] `tools init` run, `tools.yml` reviewed, and `tools sync` succeeds (step 8)
 - [ ] `register` prints `Verified` and `Stored`, and the plain-text token file is deleted (step 9)
 - [ ] `C:\ProgramData\sbx-runner` restricted (permissions section)
-- [ ] Service installed and `doctor` passes (steps 10–11, when available)
+- [ ] `run` picks up a test job, and the Scheduled Task is installed (step 10)
+- [ ] `doctor` passes (step 11)

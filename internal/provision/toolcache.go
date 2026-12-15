@@ -14,19 +14,26 @@ import (
 	"strings"
 )
 
-// Fetcher copies the content at source to dst.
-type Fetcher func(ctx context.Context, source string, dst io.Writer) error
+// Fetcher copies the content of t's source to dst. Which source applies
+// (a URL or path, winget or xget) is the Fetcher's business.
+type Fetcher func(ctx context.Context, t Tool, dst io.Writer) error
 
-// DefaultFetcher downloads http(s) URLs and copies local files (a plain path or
-// a file: URL).
-func DefaultFetcher(ctx context.Context, source string, dst io.Writer) error {
+// DefaultFetcher fetches a tool with the default Acquirer: http(s) URLs and
+// local files directly, winget and xget by running them on the host.
+func DefaultFetcher(ctx context.Context, t Tool, dst io.Writer) error {
+	return (&Acquirer{}).Fetch(ctx, t, dst)
+}
+
+// fetchSource downloads http(s) URLs and copies local files (a plain path or a
+// file: URL).
+func fetchSource(ctx context.Context, client *http.Client, source string, dst io.Writer) error {
 	u, err := url.Parse(source)
 	if err == nil && (u.Scheme == "http" || u.Scheme == "https") {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 		if err != nil {
 			return err
 		}
-		resp, err := http.DefaultClient.Do(req) // no overall timeout: large tools, bounded by ctx
+		resp, err := client.Do(req) // no overall timeout: large tools, bounded by ctx
 		if err != nil {
 			return err
 		}
@@ -105,7 +112,7 @@ func syncTool(ctx context.Context, cacheDir string, t Tool, fetch Fetcher) (Sync
 	defer func() { _ = os.Remove(tmp.Name()) }() // no-op after a successful rename
 
 	h := sha256.New()
-	if err := fetch(ctx, t.Source, io.MultiWriter(tmp, h)); err != nil {
+	if err := fetch(ctx, t, io.MultiWriter(tmp, h)); err != nil {
 		_ = tmp.Close()
 		return res, err
 	}

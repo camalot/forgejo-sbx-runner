@@ -32,6 +32,32 @@ function Write-Log([string]$Message) {
     [System.IO.File]::AppendAllText($bootstrapLog, $line + [Environment]::NewLine, $utf8)
 }
 
+# The runner's output goes to guest-local files (the runner holds them open).
+# Copy what is new to out\runner.log as it appears, so the host can show it live
+# instead of only after the runner exits.
+$runnerLog = Join-Path $out 'runner.log'
+$logOffsets = @{}
+function Sync-RunnerLog {
+    foreach ($log in @($stdoutLog, $stderrLog)) {
+        if (-not (Test-Path -LiteralPath $log)) { continue }
+        try {
+            $offset = [long]$logOffsets[$log]
+            $stream = [System.IO.File]::Open($log, 'Open', 'Read', 'ReadWrite')
+            try {
+                $count = [int]($stream.Length - $offset)
+                if ($count -le 0) { continue }
+                $null = $stream.Seek($offset, 'Begin')
+                $buffer = New-Object byte[] $count
+                $read = $stream.Read($buffer, 0, $count)
+            }
+            finally { $stream.Dispose() }
+            $logOffsets[$log] = $offset + $read
+            [System.IO.File]::AppendAllText($runnerLog, $utf8.GetString($buffer, 0, $read), $utf8)
+        }
+        catch { }   # best effort: never fail the job over a log copy
+    }
+}
+
 function Install-Tool($Tool) {
     $name = $Tool.name
     $file = $Tool.file
@@ -40,7 +66,7 @@ function Install-Tool($Tool) {
     Write-Log "installing $name ($($Tool.kind))"
 
     if (-not (Test-Path -LiteralPath $file)) {
-        throw "tool ${name}: $file is missing from the tool cache; run 'sbx-runner provision-tools' on the host"
+        throw "tool ${name}: $file is missing from the tool cache; run 'sbx-runner tools sync' on the host"
     }
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
 
@@ -130,6 +156,7 @@ try {
     # The runner logs this line when Forgejo hands it a job. Tell the host by
     # creating a marker, so the host never has to read a log the runner holds open.
     while (-not $process.WaitForExit(500)) {
+        Sync-RunnerLog
         if (-not $jobStarted -and (Select-String -Path $stdoutLog, $stderrLog -Pattern 'fetched one task' -Quiet -ErrorAction SilentlyContinue)) {
             $jobStarted = $true
             New-Item -ItemType File -Force -Path (Join-Path $out 'job-started') | Out-Null
@@ -150,11 +177,7 @@ catch {
     $exitCode = 70
 }
 finally {
-    foreach ($log in $stdoutLog, $stderrLog) {
-        if (Test-Path -LiteralPath $log) {
-            [System.IO.File]::AppendAllText((Join-Path $out 'runner.log'), [System.IO.File]::ReadAllText($log), $utf8)
-        }
-    }
+    Sync-RunnerLog
     Write-Status -ExitCode $exitCode -JobStarted $jobStarted -BootstrapSeconds $bootstrapSeconds -Failure $failure
 }
 

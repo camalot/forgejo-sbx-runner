@@ -6,7 +6,7 @@ is a manifest edit, not a code change.
 
 ## How it works
 
-1. `sbx-runner provision-tools` downloads each tool once, checks its SHA-256,
+1. `sbx-runner tools sync` downloads each tool once, checks its SHA-256,
    and stores it in `<data_dir>\toolcache\<name>\<version>\<file>`.
 2. Each sandbox gets that folder as `C:\sbx\tools`, **read-only**.
 3. At boot, `bootstrap.ps1` installs the selected tools from `C:\sbx\tools` onto
@@ -15,7 +15,90 @@ is a manifest edit, not a code change.
 
 Nothing is downloaded per job. A tool that is missing from the cache stops the
 cycle before a sandbox is booted, with a message pointing at
-`provision-tools`.
+`tools sync`.
+
+## Commands
+
+| Command | Does |
+| --- | --- |
+| `tools init [--force]` | Writes the default `tools.yml` that ships with this release. Refuses to overwrite without `--force`. |
+| `tools edit` | Opens `tools.yml` in `$VISUAL`, `$EDITOR` or notepad, then validates it. |
+| `tools path [--cache]` | Prints the manifest path, or the cache directory. |
+| `tools list` | Shows each tool, its source, profiles, and whether it is in the cache. |
+| `tools sync [--profile p]` | Downloads and verifies the tools (the old name `provision-tools` still works). |
+| `tools update [tool...] [--dry-run] [--yes]` | Finds newer versions of winget and xget tools and re-pins them; see below. |
+| `tools diff` | Compares your file with the defaults of this release. |
+
+## The default tools
+
+`tools init` writes these, pinned to a version and SHA-256 that were checked
+when the release was made:
+
+`forgejo-runner` (the runner, from `Crown0815/Forgejo-runner-windows-builder`),
+`git`, `node`, `yq` and `jq`. `node` is the nodejs.org zip (a plain `source:`
+URL with a pinned hash) rather than winget's MSI, because extracting a zip takes
+seconds and the MSI took about 135 s in the sandbox. `tools update` does not
+manage it: to bump it, change the version in the URL and in `path_add`, and
+take the new hash from `SHASUMS256.txt` on nodejs.org. PowerShell 7 is not in the list: winget's default
+package for it is an MSIX, which cannot be installed in the sandbox (no Store,
+no per-user packages). Add it from an MSI or zip source if you need it.
+
+The defaults will change between releases. They are never applied to an existing
+file: run `tools diff` after upgrading to see what is new, and copy entries over
+or `tools init --force` into a fresh file.
+
+## Where a tool comes from
+
+Each entry has exactly one of `source`, `winget` or `xget`.
+
+- **`source`**: a URL or path, as described below.
+- **`winget`**: a winget package id. `tools sync` runs `winget download --id <id>
+  --exact --version <version> --architecture x64` **on the host** and caches the
+  installer. winget verifies the installer against its own manifest, and your
+  `sha256` then pins what it returned. `file` is required, because the
+  installer's name is not known in advance.
+- **`xget`**: `owner/repo`. `tools sync` runs `xget install <owner/repo> --tag
+  <tag> --binary <file without extension>` on the host and caches the one file
+  it produces. `tag` is the release tag and defaults to `version`. `file` is
+  required.
+
+winget and xget are only used on the host, by `tools sync` and `tools update`.
+Nothing is downloaded or resolved when a sandbox boots, and the guest never
+needs either program.
+
+**winget** comes with Windows 11 (App Installer). `doctor` warns if a selected
+tool uses winget and it is missing.
+
+**xget** is installed by sbx-runner itself. This release is pinned to one xget
+version (URL, archive SHA-256 and `xget.exe` SHA-256 are in the source,
+`DefaultXGetPin`). The first time a tool needs it, sbx-runner downloads that
+archive into `<data_dir>\bin`, checks the hash before extracting, extracts only
+`xget.exe`, and checks it again. The hash is verified before **every** run, so
+an executable that another account replaced is discarded and reinstalled instead
+of run. An `xget` on `PATH` is deliberately ignored. For a host that cannot reach
+GitHub, set `SBX_RUNNER_XGET` to the path of an xget you trust; `doctor` then
+warns that it is unverified. The pinned version changes only with a new
+sbx-runner release.
+
+## Updating tools
+
+`tools update` handles `winget` and `xget` entries (plain `source` entries are
+skipped, so update those by hand). For each one it:
+
+1. finds the newest version (`winget show`, or the latest GitHub release),
+2. downloads it to compute the SHA-256,
+3. prints the old and new version and hash, and
+4. after you confirm (or with `--yes`), rewrites `version`, `tag` and `sha256` in
+   `tools.yml`, keeping your comments.
+
+`--dry-run` stops after step 3. Name tools to update only those:
+`tools update node jq`. A tool that cannot be checked is reported and left as it
+was. Updating does not touch the cache; run `tools sync` afterwards.
+
+The new hash is whatever the source serves at that moment, so an update trusts
+the source. Review the versions before putting them on a production host.
+
+## The manifest file
 
 The manifest lives at `<data_dir>\tools.yml` unless `tools.manifest` says
 otherwise. Unknown keys are errors, so a typo such as `sha25` cannot silently
@@ -46,10 +129,13 @@ tools:
 | --- | --- | --- |
 | `name` | yes | Letters, digits, `.`, `_`, `-`. Used in paths, so no separators. Unique. |
 | `version` | yes | Same character rules. Part of the cache path, so a new version is a new download. |
-| `source` | yes | An `https://` URL, a `file:` URL, or a local or UNC path. |
+| `source` | one of | An `https://` URL, a `file:` URL, or a local or UNC path. |
+| `winget` | one of | winget package id, fetched on the host. Needs `file`. |
+| `xget` | one of | `owner/repo` on GitHub, fetched on the host. Needs `file`. |
+| `tag` | no | xget release tag. Defaults to `version`. Only with `xget`. |
 | `sha256` | yes | 64 hex digits. The download is rejected and discarded if it does not match. |
 | `kind` | yes | How bootstrap installs it; see below. |
-| `file` | no | Name of the cached file. Defaults to the last part of `source`. Set it when the URL does not end in a usable file name. |
+| `file` | with `winget`/`xget` | Name of the cached file. Defaults to the last part of `source`. Set it when the URL does not end in a usable file name. For `copy` tools it is also the name of the installed file. |
 | `install` | for `exe`, `script` | Installer arguments (`msi`, `exe`) or a PowerShell snippet (`script`). |
 | `path_add` | no | Directories to put on `PATH`. Relative entries are under `C:\tools\<name>`; absolute entries are used as written. Relative entries may not contain `..`. |
 | `profiles` | no | Profiles that include this tool. Defaults to `[base]`. |
@@ -72,7 +158,7 @@ A reboot ends the sandbox, so tools that need one are not supported.
 
 A profile is a named subset of the manifest. `tools.profiles` in
 `sbx-runner.yml` lists the profiles installed into every sandbox (default:
-`base`), and `provision-tools --profile` syncs a different selection. Every
+`base`), and `tools sync --profile` syncs a different selection. Every
 profile selected at run time must be present in the cache.
 
 The runner needs `forgejo-runner.exe` on `PATH` inside the guest, so some
@@ -89,4 +175,6 @@ cannot find it.
   read it. This stops other local users planting files that every sandbox would
   then install.
 - Hashes are checked when a tool is downloaded, not on every boot. Keep the
-  cache folder's permissions as `provision-tools` sets them.
+  cache folder's permissions as `tools sync` sets them.
+- `tools.yml` decides what runs as SYSTEM in every sandbox, so treat it like code:
+  restrict who can edit it (see the permissions section of setup.md).

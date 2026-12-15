@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/camalot/forgejo-sbx-runner/internal/config"
+	"github.com/camalot/forgejo-sbx-runner/internal/provision"
+	"github.com/camalot/forgejo-sbx-runner/internal/sandbox"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -36,16 +39,62 @@ type app struct {
 	// cfg is the decoded configuration. It is set by the root command's
 	// PersistentPreRunE, so subcommands can read it from RunE.
 	cfg config.Config
+	// configFile is the config file that was read, or "" when none was found.
+	configFile string
+	// logLevel is the --log-level value, set alongside cfg.
+	logLevel string
+
+	// Backends. Production code uses the defaults from newApp; tests replace
+	// them to run commands without Windows Sandbox.
+	newDriver      func(cfg config.Config) sandboxDriver
+	newProvisioner func(cfg config.Config) (provision.Provisioner, error)
+	// powerShell overrides how doctor runs PowerShell; nil uses the real one.
+	powerShell func(ctx context.Context, script string) (string, error)
+	// newSource finds and fetches tools; nil uses winget, xget and HTTP.
+	newSource func() provision.Updater
+	// editor opens a file for `tools edit`; nil starts the user's editor.
+	editor func(ctx context.Context, path string) error
 }
 
-func newRootCommand() *cobra.Command {
+// source returns the tool source, which is the real one unless a test replaced it.
+func (a *app) source() provision.Updater {
+	if a.newSource != nil {
+		return a.newSource()
+	}
+	return &provision.Acquirer{XGetPath: a.xget().Path}
+}
+
+// xget returns the provider of the pinned xget for this host's data directory.
+func (a *app) xget() *provision.XGetProvider {
+	return provision.NewXGetProvider(a.cfg.BinDir())
+}
+
+// sandboxDriver is a sandbox backend that can also be listed, as cleanup and
+// doctor need.
+type sandboxDriver interface {
+	sandbox.Driver
+	sandbox.Lister
+}
+
+func newApp() *app {
+	return &app{
+		newDriver: func(config.Config) sandboxDriver { return sandbox.NewWSB(sandbox.WSBOptions{}) },
+		newProvisioner: func(cfg config.Config) (provision.Provisioner, error) {
+			return provision.NewManager(cfg)
+		},
+	}
+}
+
+func newRootCommand() *cobra.Command { return newRootCommandFor(newApp()) }
+
+func newRootCommandFor(a *app) *cobra.Command {
 	v := viper.New()
 	var cfgFile string
-	a := &app{}
 
 	cmd := &cobra.Command{
 		Use:           appName,
 		Short:         "Run Forgejo Actions jobs inside disposable Windows Sandboxes",
+		Long:          rootLong,
 		Version:       version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -58,6 +107,8 @@ func newRootCommand() *cobra.Command {
 				return err
 			}
 			a.cfg = cfg
+			a.configFile = v.ConfigFileUsed()
+			a.logLevel = v.GetString("log-level")
 			return nil
 		},
 	}
@@ -68,6 +119,10 @@ func newRootCommand() *cobra.Command {
 
 	cmd.AddCommand(newConfigCommand())
 	cmd.AddCommand(newRegisterCommand(a))
+	cmd.AddCommand(newRunCommand(a))
+	cmd.AddCommand(newCleanupCommand(a))
+	cmd.AddCommand(newDoctorCommand(a))
+	cmd.AddCommand(newToolsCommand(a))
 	cmd.AddCommand(newProvisionToolsCommand(a))
 	cmd.AddCommand(newVersionCommand())
 	return cmd
@@ -100,3 +155,25 @@ func loadConfig(v *viper.Viper, cfgFile string) error {
 	}
 	return nil
 }
+
+// rootLong is the top of `sbx-runner help`: the steps from a fresh host to `run`.
+const rootLong = `Run Forgejo Actions jobs inside disposable Windows Sandboxes.
+
+Setup, in order:
+
+  1. ` + appName + ` doctor
+       Check the host: Windows Sandbox enabled, virtualization, wsb.
+  2. ` + appName + ` config init --forgejo.instance https://your-forgejo.example
+       Write ` + appName + `.yml. Add --forgejo.scope, --forgejo.owner and --forgejo.repo
+       if the runners are not instance-wide.
+  3. Get-Content token.txt | ` + appName + ` register --token-stdin
+       Verify a Forgejo API token that can manage runners, and store it.
+  4. ` + appName + ` tools sync
+       Download the tools every sandbox gets. ` + appName + ` tools edit changes the list.
+  5. ` + appName + ` run
+       Run jobs until stopped (Ctrl+C).
+
+` + appName + ` run checks the config, the API token and the tools manifest first. It says which
+command to run when the config is missing or the token is missing or rejected, and writes
+the default tools.yml when there is none. It does not download tools: run step 4.
+` + appName + ` doctor --smoke boots a test sandbox.`

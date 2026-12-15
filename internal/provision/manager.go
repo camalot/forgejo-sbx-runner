@@ -94,7 +94,7 @@ func (m *Manager) Prepare(_ context.Context, runner forgejo.Runner) (run Run, er
 	tools := manifest.Select(m.cfg.Tools.Profiles)
 	for _, t := range tools {
 		if fi, err := os.Stat(t.CachePath(m.cfg.ToolCacheDir())); err != nil || fi.Size() == 0 {
-			return Run{}, fmt.Errorf("tool %s %s is not in the tool cache; run `sbx-runner provision-tools`", t.Name, t.Version)
+			return Run{}, fmt.Errorf("tool %s %s is not in the tool cache; run `sbx-runner tools sync`", t.Name, t.Version)
 		}
 	}
 

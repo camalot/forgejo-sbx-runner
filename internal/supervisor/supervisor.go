@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/camalot/forgejo-sbx-runner/internal/config"
@@ -75,6 +76,7 @@ type Options struct {
 	BackoffMin      time.Duration // first wait after a failed cycle; default 5s
 	BackoffMax      time.Duration // cap on the wait; default 5m
 	TeardownTimeout time.Duration // bound on cleanup after a cycle; default 2m
+	Heartbeat       time.Duration // how often to say it is still waiting; default 30s
 	Logger          *slog.Logger  // default: discard
 	// Sleep waits for d or until ctx ends, returning ctx's error in that case.
 	// Tests replace it; the default uses a real timer.
@@ -103,6 +105,9 @@ func New(drv sandbox.Driver, reg forgejo.Registrar, prov provision.Provisioner, 
 	}
 	if opt.TeardownTimeout <= 0 {
 		opt.TeardownTimeout = 2 * time.Minute
+	}
+	if opt.Heartbeat <= 0 {
+		opt.Heartbeat = 30 * time.Second
 	}
 	if opt.Sleep == nil {
 		opt.Sleep = sleep
@@ -167,6 +172,7 @@ func (s *Supervisor) Cycle(ctx context.Context) CycleResult {
 		return s.fail(ctx, fmt.Errorf("register: %w", err))
 	}
 	log := s.log.With("runner", runner.UUID)
+	log.Info("registered ephemeral runner", "id", runner.ID)
 
 	var st cycleState
 	res := s.execute(ctx, runner, &st)
@@ -198,7 +204,10 @@ func (s *Supervisor) execute(ctx context.Context, runner forgejo.Runner, st *cyc
 		return s.fail(ctx, fmt.Errorf("prepare: %w", err))
 	}
 	st.prepared, st.run = true, run
+	s.log.Debug("prepared run directory", "runner", runner.UUID, "dir", run.Dir)
 
+	s.log.Info("booting sandbox", "runner", runner.UUID, "boot_timeout", s.opt.Timeouts.Boot)
+	started := time.Now()
 	bootCtx, cancel := context.WithTimeout(ctx, s.opt.Timeouts.Boot)
 	h, err := s.drv.Start(bootCtx, sandbox.Spec{ConfigXML: run.ConfigXML})
 	cancel()
@@ -206,6 +215,7 @@ func (s *Supervisor) execute(ctx context.Context, runner forgejo.Runner, st *cyc
 	if err != nil {
 		return s.fail(ctx, fmt.Errorf("boot: %w", err))
 	}
+	s.log.Info("sandbox ready", "runner", runner.UUID, "sandbox", h.ID, "boot", time.Since(started).Round(100*time.Millisecond))
 
 	return s.wait(ctx, st)
 }
@@ -229,6 +239,11 @@ func (s *Supervisor) wait(ctx context.Context, st *cycleState) CycleResult {
 
 	poll := time.NewTicker(s.opt.PollInterval)
 	defer poll.Stop()
+	beat := time.NewTicker(s.opt.Heartbeat)
+	defer beat.Stop()
+	began := time.Now()
+	progress := newProgress(s.log, s.prov, st.run)
+	defer progress.flush(ctx)
 	idle := time.NewTimer(s.opt.Timeouts.MaxIdle)
 	defer idle.Stop()
 	var jobDeadline <-chan time.Time
@@ -251,6 +266,7 @@ func (s *Supervisor) wait(ctx context.Context, st *cycleState) CycleResult {
 			return s.exitResult(ctx, d, pickedUp)
 
 		case <-poll.C:
+			progress.flush(ctx)
 			if pickedUp {
 				continue
 			}
@@ -258,7 +274,15 @@ func (s *Supervisor) wait(ctx context.Context, st *cycleState) CycleResult {
 				pickedUp = true
 				idle.Stop()
 				jobDeadline = time.After(s.opt.Timeouts.Job)
+				s.log.Info("job picked up", "sandbox", st.handle.ID, "after", time.Since(began).Round(time.Second), "job_timeout", s.opt.Timeouts.Job)
 			}
+
+		case <-beat.C:
+			state := "waiting for a job"
+			if pickedUp {
+				state = "running a job"
+			}
+			s.log.Info("still "+state, "sandbox", st.handle.ID, "elapsed", time.Since(began).Round(time.Second), "last_guest_line", progress.last)
 
 		case <-idle.C:
 			return stop(OutcomeIdleTimeout)
@@ -269,6 +293,50 @@ func (s *Supervisor) wait(ctx context.Context, st *cycleState) CycleResult {
 		case <-ctx.Done():
 			return stop(OutcomeCanceled)
 		}
+	}
+}
+
+// noTaskMarker is part of the line forgejo-runner logs for each poll that
+// returns no job. Upstream's wording is not a stable interface; if it changes
+// the lines simply appear at info level again.
+const noTaskMarker = "received no task"
+
+// progress copies the guest's logs into the supervisor's log as they grow, so
+// the operator can see what the sandbox is doing. It does nothing when the
+// provisioner cannot read logs.
+type progress struct {
+	log     *slog.Logger
+	reader  provision.LogReader
+	run     provision.Run
+	offsets map[string]int64
+	last    string // most recent line, for the heartbeat
+}
+
+func newProgress(log *slog.Logger, prov provision.Provisioner, run provision.Run) *progress {
+	p := &progress{log: log, run: run, offsets: map[string]int64{}}
+	p.reader, _ = prov.(provision.LogReader)
+	return p
+}
+
+func (p *progress) flush(ctx context.Context) {
+	if p.reader == nil {
+		return
+	}
+	lines, err := p.reader.ReadGuestLogs(ctx, p.run, p.offsets)
+	if err != nil {
+		p.log.Debug("read guest logs failed", "error", err)
+		return
+	}
+	for _, l := range lines {
+		// The runner polls every two seconds and logs each empty poll. That is
+		// not progress, so keep it out of the default log; the heartbeat still
+		// shows it as the last line, and --log-level debug shows every one.
+		level := slog.LevelInfo
+		if strings.Contains(l.Text, noTaskMarker) {
+			level = slog.LevelDebug
+		}
+		p.log.Log(ctx, level, "guest", "source", l.Source, "line", l.Text)
+		p.last = l.Text
 	}
 }
 

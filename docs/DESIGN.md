@@ -1,6 +1,6 @@
 # Design Spec: Sandboxed Forgejo Runner on Windows (`sbx-runner`)
 
-Status: Draft v0.3 — 2026-12-14 (maintainer answers and `wsb` field notes folded in, see §12, §14)
+Status: Draft v0.4 — 2026-12-15 (maintainer answers and `wsb` field notes folded in, see §12, §14)
 Audience: the maintainer of this repo (implementation spec)
 
 ## 1. Goal
@@ -223,8 +223,9 @@ Single module, `cmd/sbx-runner`, internal packages:
 | `internal/sandbox` | `SandboxDriver` interface + `wsb` implementation. |
 | `internal/supervisor` | State machine in §4.1, timeouts, backoff, signals. |
 | `internal/provision` | Build run dir, render guest `config.yml`, `bootstrap.ps1`, toolchain share layout, `tools.yml` manifest download + SHA-256 verify (§8.1). |
+| `internal/doctor` | Host readiness checks behind `sbx-runner doctor`, plus the opt-in `--smoke` sandbox boot. |
 | `internal/health` | Health file, Windows Event Log, optional local HTTP `/healthz`. |
-| `cmd/sbx-runner` | CLI: `register`, `run`, `install-task` (later `install-service`), `doctor`, `status`, `cleanup`. |
+| `cmd/sbx-runner` | CLI: `register`, `tools` (`init`, `edit`, `path`, `list`, `sync`, `update`, `diff`), `run`, `cleanup`, `doctor` (built); `schedule` and `service` (planned, §15), `status` (not built). |
 
 ```go
 type SandboxDriver interface {
@@ -262,7 +263,7 @@ free disk on `Q:`.
 The sandbox starts as a clean Windows 11 image, so everything a workflow needs
 must be provided:
 
-- **Toolchain share** (`tools\`, RO, prepared by `sbx-runner provision-tools`):
+- **Toolchain share** (`tools\`, RO, prepared by `sbx-runner tools sync`):
   `forgejo-runner.exe` (from the builder repo release, pinned + hash-checked),
   `git`, `pwsh`, Node LTS (needed by JS actions such as `actions/checkout`),
   plus job-specific SDKs per label set. Prefer portable/zip installs that run
@@ -293,7 +294,7 @@ manifest edit, not a code change.
   `version`, `source` (URL or local file), `sha256`, `kind` (`zip` | `msi` |
   `exe` | `script`), `install` (args or a PowerShell snippet), `path_add`
   (directories to put on PATH), and `profiles` (which label profiles need it).
-- `sbx-runner provision-tools` downloads each source once, **verifies the
+- `sbx-runner tools sync` downloads each source once, **verifies the
   SHA-256**, and stores it in a host `toolcache\` folder (never re-downloaded
   per job). That folder is mapped **read-only** into the guest as `tools\`.
 - Bootstrap installs the baseline from `tools\` to local guest disk before
@@ -312,6 +313,19 @@ manifest edit, not a code change.
 - **Signing tools / secrets**: certificates and signing keys must **not** be
   baked into `tools\`. Deliver them as Forgejo secrets at job time (or an
   external signer); the guest share is readable by guest admin (§7).
+
+- **Where the files come from (D8).** An entry names one source: a URL or path,
+  a winget package id, or a GitHub repo for xget. winget and xget run on the
+  **host** during `tools sync` and fill the same hash-verified cache; the guest
+  never runs them (no winget in Windows Sandbox). The shipped defaults are
+  embedded in the binary and pinned; `tools init` writes them, `tools update`
+  re-pins winget/xget entries after confirmation, and `tools diff` shows how a
+  file differs from a newer release's defaults. See [tools.md](tools.md).
+  winget is a Windows 11 component and only checked for (`doctor`). xget is a
+  **host tool** that sbx-runner pins and installs itself into `<data_dir>\bin`
+  (archive and executable SHA-256 in the binary, re-verified before every run;
+  `PATH` is ignored; `SBX_RUNNER_XGET` is the explicit override). It is never
+  copied into a sandbox.
 
 **Tier 2 — workflow-installed tools (job time)**
 
@@ -613,3 +627,89 @@ the upstream runner source on `code.forgejo.org/forgejo/runner` (main).
   against upstream's file-URL parsing on Windows.
 - `--handle` asks for a specific job attempt (Forgejo 15 and newer) and is not
   used: the sandbox takes whatever job Forgejo assigns it.
+- **Labels are not set by registration, and `one-job` does not declare them**
+  (verified 2026-12-15 against upstream `job.go`, and live). The API's create
+  request has no labels field, and `daemon` is the only command that calls the
+  runner protocol's `Declare`. An API-created runner therefore shows in Forgejo
+  with **no labels** and no job's `runs-on` matches it. `sbx-runner` declares
+  the configured labels itself, right after creating the runner, with a Connect
+  JSON POST to `/api/actions/runner.v1.RunnerService/Declare` authenticated by
+  the runner's own uuid and token (the API token is not sent). A failed declare
+  deletes the runner and fails the cycle. Live check: the runner then reads
+  `labels: ["windows-latest"]`, `status: idle`.
+- **Runner online time.** Declaring labels makes the runner appear online at
+  registration, but nothing polls for jobs until bootstrap has installed the
+  tools and started `one-job`. With the default tools that was about 160 s, of
+  which Node's MSI took 135 s; Node is now a zip (6.5 s) and a runner polls about 38 s after registering, inside the §8.1 60 s budget (docs/runner-flow.md). A job queued meanwhile waits.
+
+## 15. Running unattended: `run` preflight, `schedule`, `service` (plan, not built)
+
+Status: the `run` preflight (15.1) is built. 15.2 to 15.6 are a **plan for review**; nothing in them is
+implemented, and 15.6 lists the decisions still open. They replace the `install-task` / `install-service`
+commands named in §5, §11 and D6 (same behaviour, new names, one verb set for both launchers).
+
+### 15.1 `run` preflight (built)
+
+`run` checks its prerequisites in order and either fixes the problem itself or fails with the command to run:
+
+| Check | Result when it fails |
+| --- | --- |
+| A config file was found (`./sbx-runner.yml` or the user config dir), or `forgejo.instance` came from a flag or environment variable | Fails: run `sbx-runner config init --forgejo.instance ...`. |
+| A stored API token exists | Fails: run `sbx-runner register`. |
+| `tools.yml` exists at `<data_dir>\tools.yml` | Writes the embedded defaults (the same code as `tools init`, no subprocess) and logs it. If `tools.manifest` names a path that is missing, it fails instead: the operator chose that path. |
+| Forgejo is reachable and >= 15 | Fails with the Forgejo error. |
+| Forgejo accepts the token for the configured scope | The check creates and deletes one runner. HTTP 401/403 fails: run `sbx-runner register` with a token that can manage runners. |
+
+`run` does not download tools; `tools sync` does. A missing cache file is reported by the provisioner at boot.
+`sbx-runner help` lists the setup steps to reach `run`.
+
+### 15.2 Commands
+
+```
+sbx-runner schedule register|unregister|start|stop    # Scheduled Task (the default launcher, D6)
+sbx-runner service  register|unregister|start|stop    # Windows service (later, same verbs)
+```
+
+Both run `sbx-runner run --config <absolute path>` as a dedicated local user (decided: password prompted).
+Both need an elevated shell. A `status` verb for each is proposed (registered? running? last result), not yet agreed.
+
+### 15.3 Readiness gate
+
+`register` and `start` first run the same checks as `sbx-runner doctor` (without `--smoke`) plus the 15.1
+checks, and the tool cache check from `tools sync`. If any fails, nothing is registered or started and the
+output lists every failed check with the command that fixes it (one list, not one error at a time). The
+account is also checked: it exists, is not an administrator by accident of group membership we cannot
+justify, and can log on as a batch job (task) or as a service (service); the fix is printed when it cannot.
+
+### 15.4 Account and password
+
+A dedicated local user (D2/D6, §13 item 4). The password is read from a no-echo prompt, or from standard
+input with `--password-stdin` for automation. It is handed to the Task Scheduler or the Service Control
+Manager and is **not** stored by sbx-runner, logged, or put on a command line. A `schedule`/`service` register
+therefore cannot be replayed from a file; changing the password means registering again.
+
+### 15.5 Scheduled Task settings, and one instance only
+
+- Triggers: at system startup and at logon of the account (decided: both). Run whether the user is logged on or not.
+- Settings: no execution time limit; start when available; restart on failure (3 times, 1 minute apart);
+  multiple instances: do not start a new one.
+- **One `run` per host.** Windows Sandbox allows one instance, and both triggers can fire. `run` takes a
+  host-wide named mutex at startup; if it is already held it logs "already running" and exits 0 (decided:
+  the second start just exits). This also covers the task and the service both being registered. Exiting 0
+  matters: a non-zero exit would trigger the restart-on-failure setting. The mutex is taken before the
+  startup cleanup, which would otherwise kill the running instance's sandbox.
+- Stopping: `stop` signals `run`, which finishes the current teardown (Ctrl+C semantics), and waits for the
+  teardown deadline before forcing the task or service down.
+
+### 15.6 Open points before building
+
+1. **Logging.** A task or service has no console. `run` needs a log destination: a rotating file under
+   `<data_dir>\logs` (`--log-file`), the Windows Event Log, or both. Not decided.
+2. **Spike 1 first.** Whether `wsb` works from a task or service with no logged-on session is unverified (§10).
+   The register verbs should be built after a manual task proves it, and `doctor` should gain a check for it.
+3. **Service plumbing.** `golang.org/x/sys/windows/svc` (the service must report Running quickly, map Stop to
+   context cancel, and set a stop timeout longer than a teardown); recovery actions via SCM.
+4. **Both registered.** Proposed: `register` refuses when the other launcher is already registered; the mutex is
+   the backstop.
+5. **`unregister`** stops the task or service, waits for teardown, then runs `cleanup`.
+6. **Testability.** Put the scheduler and the SCM behind interfaces with fakes; tests must not touch the real ones.

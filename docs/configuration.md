@@ -58,9 +58,9 @@ forgejo:
   name: windows-sbx
   labels:
     - windows-latest
-  scope: repo        # instance, org or repo
-  owner: acme        # organization, or repository owner
-  repo: widgets      # repository name, for scope repo
+  scope: instance    # instance (the default), org or repo
+  # owner: acme      # organization, or repository owner (scope org or repo)
+  # repo: widgets    # repository name (scope repo)
 
 tools:
   # manifest: C:\ProgramData\sbx-runner\tools.yml   # default: <data_dir>\tools.yml
@@ -81,7 +81,7 @@ timeouts:
 Defaults use `%ProgramData%\sbx-runner` for host data, `windows-sbx` for the
 runner name, `windows-latest` for its label, `nat` networking, a 120-second
 sandbox boot timeout, a 30-minute idle limit, a 3-hour job timeout, and the
-`base` tool profile. `forgejo.instance` and `forgejo.scope` are required by
+`base` tool profile, and `instance` for `forgejo.scope`. `forgejo.instance` is required by
 commands that connect to Forgejo; they may be omitted for commands that do not
 need a connection.
 
@@ -127,6 +127,6 @@ or shell history. Run `register` as the same account that runs the supervisor.
 ## Tools
 
 Each sandbox starts from a clean Windows image. `tools.yml` lists what to
-install into it; see [tools.md](tools.md). `sbx-runner provision-tools`
+install into it; see [tools.md](tools.md). `sbx-runner tools sync`
 downloads and verifies those tools into `<data_dir>\toolcache`, which is shared
 read-only with every sandbox.

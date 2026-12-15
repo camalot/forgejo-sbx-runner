@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +37,13 @@ type ClientOptions struct {
 	Repo     string // repository name for ScopeRepo
 	Token    string // API token allowed to manage runners at Scope
 	Name     string // name given to each ephemeral runner
+	// Labels are declared for each runner after it is created (names only, for
+	// example "windows-latest"). Forgejo gives an API-created runner no labels,
+	// and `forgejo-runner one-job` does not declare any, so without this no
+	// job's runs-on matches. Empty skips the declaration.
+	Labels []string
+	// Version is reported as the runner version in Declare. Default: sbx-runner.
+	Version string
 	// HTTPClient is used for all requests. Default: a client with a 30 s timeout.
 	HTTPClient *http.Client
 }
@@ -46,6 +54,9 @@ type Client struct {
 	runners    string // path prefix of the runners collection, below base
 	token      string
 	name       string
+	labels     []string
+	version    string
+	instance   string // base URL without a trailing slash
 	httpClient *http.Client
 }
 
@@ -91,6 +102,9 @@ func NewClient(opt ClientOptions) (*Client, error) {
 		runners:    runners,
 		token:      opt.Token,
 		name:       opt.Name,
+		labels:     slices.Clone(opt.Labels),
+		version:    firstNonEmpty(opt.Version, "sbx-runner"),
+		instance:   strings.TrimRight(opt.Instance, "/"),
 		httpClient: hc,
 	}, nil
 }
@@ -155,7 +169,69 @@ func (c *Client) Register(ctx context.Context) (Runner, error) {
 	if out.ID == 0 || out.UUID == "" || out.Token == "" {
 		return Runner{}, errors.New("register runner: response is missing id, uuid or token")
 	}
-	return Runner{ID: out.ID, UUID: out.UUID, Token: out.Token}, nil
+	r := Runner{ID: out.ID, UUID: out.UUID, Token: out.Token}
+	if len(c.labels) > 0 {
+		if err := c.declare(ctx, r); err != nil {
+			// A runner without labels can never get a job; do not leave it behind.
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			_ = c.Delete(cleanup, r)
+			return Runner{}, fmt.Errorf("declare labels: %w", err)
+		}
+	}
+	return r, nil
+}
+
+// declare tells Forgejo the runner's labels, as `forgejo-runner daemon` does at
+// startup. It uses the runner protocol (Connect, JSON encoding) with the
+// runner's own uuid and token; the API token is not sent.
+func (c *Client) declare(ctx context.Context, r Runner) error {
+	body, err := json.Marshal(map[string]any{"version": c.version, "labels": c.labels})
+	if err != nil {
+		return err
+	}
+	const path = "/api/actions/runner.v1.RunnerService/Declare"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.instance+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	req.Header.Set("x-runner-uuid", r.UUID)
+	req.Header.Set("x-runner-token", r.Token)
+	req.Header.Set("User-Agent", "sbx-runner")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return redact(redact(err, c.token), r.Token)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return &HTTPError{Method: http.MethodPost, Path: path, Status: resp.StatusCode, Message: connectMessage(data)}
+	}
+	return nil
+}
+
+// connectMessage extracts the message of a Connect error body, {"code","message"}.
+func connectMessage(data []byte) string {
+	var e struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(data, &e) == nil && (e.Code != "" || e.Message != "") {
+		return strings.TrimSpace(e.Code + " " + e.Message)
+	}
+	return errorMessage(data)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // Delete implements Registrar. A runner Forgejo no longer has is not an error.

@@ -73,6 +73,7 @@ func Defaults() Config {
 		DataDir: filepath.Join(dataDir, "sbx-runner"),
 		Forgejo: ForgejoConfig{
 			Name:   "windows-sbx",
+			Scope:  "instance",
 			Labels: []string{"windows-latest"},
 		},
 		Sandbox: SandboxConfig{Network: "nat"},
@@ -196,6 +197,10 @@ func (c Config) validateScope() error {
 
 // RunsDir holds one directory per sandbox cycle.
 func (c Config) RunsDir() string { return filepath.Join(c.DataDir, "runs") }
+
+// BinDir holds host-side helper programs that sbx-runner downloads and pins,
+// such as xget. Nothing here is shared with a sandbox.
+func (c Config) BinDir() string { return filepath.Join(c.DataDir, "bin") }
 
 // ToolCacheDir holds verified tool downloads, shared read-only with the guest.
 func (c Config) ToolCacheDir() string { return filepath.Join(c.DataDir, "toolcache") }

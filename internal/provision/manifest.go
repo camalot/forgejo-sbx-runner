@@ -32,6 +32,9 @@ type Tool struct {
 	Name     string   `yaml:"name"`
 	Version  string   `yaml:"version"`
 	Source   string   `yaml:"source"` // https URL, file: URL or local path
+	Winget   string   `yaml:"winget"` // winget package id; fetched on the host with `winget download`
+	XGet     string   `yaml:"xget"`   // owner/repo; fetched on the host with xget from GitHub releases
+	Tag      string   `yaml:"tag"`    // xget release tag; default: version
 	SHA256   string   `yaml:"sha256"`
 	Kind     string   `yaml:"kind"`
 	File     string   `yaml:"file"`     // cached file name; default: base name of source
@@ -48,6 +51,10 @@ type Manifest struct {
 var (
 	safeName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	sha256Re = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	// Ids and repositories reach a program's command line, so they must not
+	// start with '-' (an option) and may not contain separators or spaces.
+	wingetIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	repoRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$`)
 )
 
 // LoadManifest reads and validates tools.yml. Unknown keys are errors, so a
@@ -97,8 +104,8 @@ func (m Manifest) Validate() error {
 		if !safeName.MatchString(t.Version) {
 			return fmt.Errorf("%s: version must be letters, digits, '.', '_' or '-'", who)
 		}
-		if strings.TrimSpace(t.Source) == "" {
-			return fmt.Errorf("%s: source is required", who)
+		if err := t.validateSource(); err != nil {
+			return fmt.Errorf("%s: %w", who, err)
 		}
 		if !sha256Re.MatchString(t.SHA256) {
 			return fmt.Errorf("%s: sha256 must be 64 hex digits", who)
@@ -131,6 +138,50 @@ func (m Manifest) Validate() error {
 		}
 	}
 	return nil
+}
+
+// validateSource checks that exactly one of source, winget and xget is set,
+// and that the value is safe to hand to a program as an argument.
+func (t Tool) validateSource() error {
+	n := 0
+	for _, v := range []string{t.Source, t.Winget, t.XGet} {
+		if strings.TrimSpace(v) != "" {
+			n++
+		}
+	}
+	switch {
+	case n == 0:
+		return errors.New("one of source, winget or xget is required")
+	case n > 1:
+		return errors.New("use only one of source, winget and xget")
+	}
+	if t.Winget == "" && t.XGet == "" {
+		if t.Tag != "" {
+			return errors.New("tag only applies to xget")
+		}
+		return nil
+	}
+	if t.File == "" {
+		return errors.New("file is required with winget or xget, because the downloaded file's name is not known in advance")
+	}
+	if t.Winget != "" && !wingetIDRe.MatchString(t.Winget) {
+		return fmt.Errorf("winget id %q must be letters, digits, '.', '_' or '-'", t.Winget)
+	}
+	if t.XGet != "" && !repoRe.MatchString(t.XGet) {
+		return fmt.Errorf("xget %q must be owner/repo", t.XGet)
+	}
+	if t.Tag != "" && (!safeName.MatchString(t.Tag) || t.Winget != "") {
+		return fmt.Errorf("tag %q must be letters, digits, '.', '_' or '-', and only applies to xget", t.Tag)
+	}
+	return nil
+}
+
+// ReleaseTag is the xget release tag to download: tag, or version when unset.
+func (t Tool) ReleaseTag() string {
+	if t.Tag != "" {
+		return t.Tag
+	}
+	return t.Version
 }
 
 // CacheFile is the file name under which the download is cached.

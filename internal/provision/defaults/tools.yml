@@ -1,0 +1,57 @@
+# sbx-runner tools manifest. See docs/tools.md.
+#
+# Each tool is fetched once on the host (`sbx-runner tools sync`), checked
+# against the pinned sha256, and installed in every sandbox at boot from the
+# read-only tool cache. Windows Sandbox has no winget or Store, so winget and
+# xget run on the HOST only.
+#
+# Add your own tools below. Newer versions of winget and xget tools come from
+# `sbx-runner tools update`, which rewrites version, tag and sha256 for you.
+tools:
+
+
+  - name: forgejo-runner
+    version: 13.3.0
+    tag: v13.3.0
+    xget: Crown0815/Forgejo-runner-windows-builder
+    sha256: 1650b9993bdcf6bacce7da0209ee7aa41472017c4ea4da6d1261645cec7b6ecd
+    kind: copy
+    file: forgejo-runner.exe
+    path_add: ["."]
+
+  - name: git
+    version: 2.56.1.2
+    winget: Git.Git
+    sha256: 4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f
+    kind: exe
+    file: git-installer.exe
+    install: /VERYSILENT /NORESTART /NOCANCEL /SP- /SUPPRESSMSGBOXES /DIR="C:\tools\git"
+    path_add: [cmd]
+
+  # Node comes from the nodejs.org zip, not winget's MSI: extracting a zip takes
+  # seconds, the MSI took ~135 s in the sandbox. `tools update` does not manage
+  # this entry (plain source URL); to bump it, change the version in the URL and
+  # in path_add, and the sha256 from https://nodejs.org/dist/vX/SHASUMS256.txt.
+  - name: node
+    version: 26.12.1
+    source: https://nodejs.org/dist/v26.12.1/node-v26.12.1-win-x64.zip
+    sha256: b3efd5c70cba3308ed46e7e699a9b8aac075bbc6b027fcb39c84c31acc25e2b4
+    kind: zip
+    path_add: [node-v26.12.1-win-x64]
+
+  - name: yq
+    version: 4.55.1
+    winget: MikeFarah.yq
+    sha256: a9d709afb70d6ac5dc1a4e710560158c856b62041ca2759aa7fdb2b1f8929878
+    kind: copy
+    file: yq.exe
+    path_add: ["."]
+
+  - name: jq
+    version: 1.8.2
+    tag: jq-1.8.2
+    xget: jqlang/jq
+    sha256: a6fc67fedaf9128a3309a1e2ebb8b986aeccf70122ee46d2cb4849e423f0c627
+    kind: copy
+    file: jq.exe
+    path_add: ["."]

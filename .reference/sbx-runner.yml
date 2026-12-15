@@ -1,0 +1,29 @@
+# sbx-runner configuration. See docs/configuration.md for details.
+data_dir: C:\ProgramData\sbx-runner
+
+forgejo:
+  # Base URL of the Forgejo instance. Required to run the supervisor.
+  instance: https://git.bit13.com
+  name: windows-sbx
+  labels:
+    - windows-sbx
+    - windows-latest
+  # Where ephemeral runners are created: instance (admin token), org (needs owner)
+  # or repo (needs owner and repo). The API token is stored by `sbx-runner register`.
+  scope: instance
+
+sandbox:
+  # Windows Sandbox defaults to its platform memory allocation when omitted.
+  # memory_in_mb: 8192
+  network: nat # nat or restricted
+
+timeouts:
+  boot: 2m
+  max_idle: 30m
+  job: 3h
+
+tools:
+  # Defaults to <data_dir>\tools.yml when omitted.
+  # manifest: C:\ProgramData\sbx-runner\tools.yml
+  profiles:
+    - base

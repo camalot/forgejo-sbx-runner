@@ -23,9 +23,9 @@ func tool(name, content string) Tool {
 
 // memFetcher serves content by tool name and counts fetches.
 func memFetcher(content map[string]string, calls *int) Fetcher {
-	return func(_ context.Context, source string, dst io.Writer) error {
+	return func(_ context.Context, t Tool, dst io.Writer) error {
 		*calls++
-		c, ok := content[strings.TrimPrefix(source, "mem://")]
+		c, ok := content[strings.TrimPrefix(t.Source, "mem://")]
 		if !ok {
 			return errors.New("404 not found")
 		}
@@ -130,7 +130,7 @@ func TestDefaultFetcher(t *testing.T) {
 
 	fetch := func(source string) (string, error) {
 		var b strings.Builder
-		err := DefaultFetcher(context.Background(), source, &b)
+		err := DefaultFetcher(context.Background(), Tool{Source: source}, &b)
 		return b.String(), err
 	}
 

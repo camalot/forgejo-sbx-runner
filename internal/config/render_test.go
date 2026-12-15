@@ -56,7 +56,7 @@ func TestRenderRoundTripsCustomValues(t *testing.T) {
 
 func TestRenderOmitsUnsetOptionalValues(t *testing.T) {
 	out := string(Defaults().Render())
-	for _, want := range []string{"# instance: https://forgejo.example/", "# scope: repo", "# memory_in_mb: 8192", "- base", "boot: 2m\n", "max_idle: 30m\n", "job: 3h\n"} {
+	for _, want := range []string{"# instance: https://forgejo.example/", "  scope: instance\n", "# memory_in_mb: 8192", "- base", "boot: 2m\n", "max_idle: 30m\n", "job: 3h\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("rendered config missing %q:\n%s", want, out)
 		}

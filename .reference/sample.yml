@@ -1,0 +1,14 @@
+---
+
+name: Test Workflow
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-sbx
+    steps:
+      - run: |
+          Write-Host "Hello from Windows Sandbox!"
+        shell: powershell

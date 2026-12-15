@@ -416,3 +416,26 @@ func TestOSRunnerMissingExecutableIsAnError(t *testing.T) {
 		t.Fatal("expected an error for a missing executable")
 	}
 }
+
+func TestListReturnsRunningSandboxes(t *testing.T) {
+	f := &fakeWSB{handlers: map[string]func(context.Context, []string) (RunResult, error){"list": staticList(listWith("a", "b"))}}
+	got, err := f.driver().List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []Handle{{ID: "a"}, {ID: "b"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("List = %v, want %v", got, want)
+	}
+
+	f = &fakeWSB{handlers: map[string]func(context.Context, []string) (RunResult, error){"list": staticList(listEmpty)}}
+	if got, err := f.driver().List(context.Background()); err != nil || len(got) != 0 {
+		t.Errorf("List on a clean host = %v, %v", got, err)
+	}
+
+	f = &fakeWSB{handlers: map[string]func(context.Context, []string) (RunResult, error){
+		"list": func(context.Context, []string) (RunResult, error) { return RunResult{}, errors.New("boom") },
+	}}
+	if _, err := f.driver().List(context.Background()); err == nil {
+		t.Error("List should report wsb failures")
+	}
+}

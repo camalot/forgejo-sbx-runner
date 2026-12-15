@@ -43,3 +43,10 @@ type Driver interface {
 	// idempotent: stopping a sandbox that no longer exists returns nil.
 	Stop(ctx context.Context, h Handle) error
 }
+
+// Lister is implemented by drivers that can enumerate running sandboxes. The
+// cleanup and doctor commands need it; the supervisor does not.
+type Lister interface {
+	// List returns the sandboxes that are currently running.
+	List(ctx context.Context) ([]Handle, error)
+}

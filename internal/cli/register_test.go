@@ -23,6 +23,7 @@ type fakeForgejo struct {
 	validAuth string // accepted Authorization header, empty = accept anything
 	deleteOK  bool
 	requests  []string
+	declared  []string // Content-Type of each Declare call
 }
 
 func newFakeForgejo(t *testing.T) *fakeForgejo {
@@ -35,6 +36,16 @@ func newFakeForgejo(t *testing.T) *fakeForgejo {
 		switch {
 		case r.URL.Path == "/api/v1/version":
 			fmt.Fprintf(w, `{"version": %q}`, f.version)
+		case r.URL.Path == "/api/actions/runner.v1.RunnerService/Declare":
+			// The runner protocol authenticates with the runner's own credentials.
+			if r.Header.Get("x-runner-token") != "runner-token" || r.Header.Get("x-runner-uuid") != "u-1" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			f.mu.Lock()
+			f.declared = append(f.declared, r.Header.Get("Content-Type"))
+			f.mu.Unlock()
+			fmt.Fprint(w, `{}`)
 		case r.Header.Get("Authorization") != f.validAuth:
 			w.WriteHeader(http.StatusUnauthorized)
 			fmt.Fprint(w, `{"message": "token is invalid"}`)
@@ -102,7 +113,7 @@ func TestRegisterVerifiesThenStoresToken(t *testing.T) {
 	if strings.Contains(out, "good-token") {
 		t.Error("the token was printed")
 	}
-	want := []string{"GET /api/v1/version", "POST /api/v1/admin/actions/runners", "DELETE /api/v1/admin/actions/runners/5"}
+	want := []string{"GET /api/v1/version", "POST /api/v1/admin/actions/runners", "POST /api/actions/runner.v1.RunnerService/Declare", "DELETE /api/v1/admin/actions/runners/5"}
 	if strings.Join(f.requests, ",") != strings.Join(want, ",") {
 		t.Errorf("requests = %v, want %v", f.requests, want)
 	}

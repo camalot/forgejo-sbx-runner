@@ -189,6 +189,10 @@ func TestValidateForRunRequiresForgejoInstance(t *testing.T) {
 func TestValidateForRunRequiresScope(t *testing.T) {
 	cfg := Defaults()
 	cfg.Forgejo.Instance = "https://forgejo.example/"
+	if cfg.Forgejo.Scope != ScopeInstance {
+		t.Fatalf("default scope = %q, want %q", cfg.Forgejo.Scope, ScopeInstance)
+	}
+	cfg.Forgejo.Scope = ""
 	if err := cfg.ValidateForRun(); err == nil || !strings.Contains(err.Error(), "forgejo.scope") {
 		t.Fatalf("ValidateForRun() error = %v, want missing scope error", err)
 	}
