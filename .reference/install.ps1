@@ -1,0 +1,5 @@
+#!/usr/bin/env pwsh
+
+xget install Crown0815/Forgejo-runner-windows-builder --to C:\forgejo\bin 
+
+# xget install shanselman/sandbox-mcp --to C:\forgejo\bin

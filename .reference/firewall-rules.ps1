@@ -1,0 +1,2 @@
+New-NetFirewallRule -DisplayName "Forgejo Runner" -Direction Outbound -Program "C:\Data\Applications\forgejo-runner\forgejo-runner.exe" -Action Allow
+New-NetFirewallRule -DisplayName "Forgejo Runner (Inbound)" -Direction Inbound -Program "C:\Data\Applications\forgejo-runner\forgejo-runner.exe" -Action Allow
