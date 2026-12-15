@@ -1,0 +1,33 @@
+{
+  "workspaceTasks.enabledTaskTypes": {
+    "ant": false,
+    "ruby": false,
+    "bitbucket": false,
+    "cake": false,
+    "cmake": false,
+    "composer": false,
+    "cargo": false,
+    "cargo-make": false,
+    "deno": false,
+    "gitlab-ci": false,
+    "gradle": false,
+    "grunt": false,
+    "gulp": false,
+    "jupyter": false,
+    "just": false,
+    "make": false,
+    "maven": false,
+    "msbuild": false,
+    "mise": false,
+    "npm": false,
+    "pipenv": false,
+    "poe": false,
+    "poetry": false,
+    "pnpm": true,
+    "rake": false
+  },
+  "workspaceTasks.groups.taskSeparator": ":",
+  "workspaceTasks.groups.recentTasks.enabled": true,
+  "workspaceTasks.groups.useParentFolder": true,
+  "workspaceTasks.recentTasks.maxItems": 5
+}

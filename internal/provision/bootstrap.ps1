@@ -1,0 +1,161 @@
+# sbx-runner guest bootstrap. Runs inside Windows Sandbox as NT AUTHORITY\SYSTEM
+# (wsb exec -r System), started by the host with:
+#   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\sbx\in\bootstrap.ps1
+#
+# Layout (shared from the host): C:\sbx\in (read-only), C:\sbx\out (read-write),
+# C:\sbx\tools (read-only tool cache). Everything the job touches is on
+# guest-local disk under C:\work.
+#
+# The host learns the result from files in C:\sbx\out:
+#   job-started    created when the runner reports it fetched a task
+#   status.json    exit code, timings and any bootstrap error
+#   bootstrap.log  this script's log
+#   runner.log     forgejo-runner output
+# This script exits with the runner's exit code, or 70 if bootstrap itself failed.
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+$in = 'C:\sbx\in'
+$out = 'C:\sbx\out'
+$work = 'C:\work'
+$toolsRoot = 'C:\tools'
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
+$bootstrapLog = Join-Path $out 'bootstrap.log'
+
+# Windows PowerShell 5.1 writes a byte-order mark with -Encoding UTF8, which
+# breaks JSON parsers on the host. Write through .NET without one.
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+
+function Write-Log([string]$Message) {
+    $line = '{0} {1}' -f (Get-Date).ToUniversalTime().ToString('o'), $Message
+    [System.IO.File]::AppendAllText($bootstrapLog, $line + [Environment]::NewLine, $utf8)
+}
+
+function Install-Tool($Tool) {
+    $name = $Tool.name
+    $file = $Tool.file
+    $dest = Join-Path $toolsRoot $name
+    $started = $clock.Elapsed.TotalSeconds
+    Write-Log "installing $name ($($Tool.kind))"
+
+    if (-not (Test-Path -LiteralPath $file)) {
+        throw "tool ${name}: $file is missing from the tool cache; run 'sbx-runner provision-tools' on the host"
+    }
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+
+    switch ($Tool.kind) {
+        'copy' {
+            Copy-Item -LiteralPath $file -Destination $dest -Force
+        }
+        'zip' {
+            Expand-Archive -LiteralPath $file -DestinationPath $dest -Force
+        }
+        'msi' {
+            $extra = if ($Tool.install) { $Tool.install } else { '/qn /norestart' }
+            $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/i `"$file`" $extra" -Wait -PassThru
+            if ($p.ExitCode -notin 0, 3010) { throw "tool ${name}: msiexec exited with code $($p.ExitCode)" }
+        }
+        'exe' {
+            $p = Start-Process -FilePath $file -ArgumentList $Tool.install -Wait -PassThru
+            if ($p.ExitCode -notin 0, 3010) { throw "tool ${name}: installer exited with code $($p.ExitCode)" }
+        }
+        'script' {
+            $ToolFile = $file
+            $ToolDir = $dest
+            & ([scriptblock]::Create($Tool.install))
+        }
+        default {
+            throw "tool ${name}: unknown kind '$($Tool.kind)'"
+        }
+    }
+
+    foreach ($p in @($Tool.path_add)) {
+        if (-not $p) { continue }
+        $dir = if ([System.IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $dest $p }
+        $env:Path = "$dir;$env:Path"
+    }
+    Write-Log ('installed {0} in {1:n1}s' -f $name, ($clock.Elapsed.TotalSeconds - $started))
+}
+
+function Write-Status([int]$ExitCode, [bool]$JobStarted, $BootstrapSeconds, [string]$Failure) {
+    $status = [ordered]@{
+        exit_code         = $ExitCode
+        job_started       = $JobStarted
+        bootstrap_seconds = $BootstrapSeconds
+        total_seconds     = [math]::Round($clock.Elapsed.TotalSeconds, 1)
+        error             = $Failure
+    } | ConvertTo-Json
+    [System.IO.File]::WriteAllText((Join-Path $out 'status.json'), $status, $utf8)
+}
+
+$exitCode = 70
+$jobStarted = $false
+$bootstrapSeconds = $null
+$failure = $null
+$stdoutLog = Join-Path $work 'runner.out.log'
+$stderrLog = Join-Path $work 'runner.err.log'
+
+try {
+    Write-Log 'bootstrap starting'
+    $plan = Get-Content -LiteralPath (Join-Path $in 'plan.json') -Raw | ConvertFrom-Json
+
+    # The SYSTEM profile is not a usable home: point everything at guest-local disk.
+    foreach ($d in $work, $toolsRoot, "$work\home", "$work\tmp", "$work\cache", "$work\jobs", "$work\toolcache", "$work\npm") {
+        New-Item -ItemType Directory -Force -Path $d | Out-Null
+    }
+    $env:HOME = "$work\home"
+    $env:USERPROFILE = "$work\home"
+    $env:TEMP = "$work\tmp"
+    $env:TMP = "$work\tmp"
+    $env:RUNNER_TOOL_CACHE = "$work\toolcache"
+    $env:npm_config_cache = "$work\npm"
+
+    foreach ($tool in @($plan.tools)) { Install-Tool $tool }
+
+    if (Get-Command git.exe -ErrorAction SilentlyContinue) {
+        & git.exe config --system safe.directory '*'
+    }
+
+    $runner = (Get-Command forgejo-runner.exe -ErrorAction Stop).Source
+    $bootstrapSeconds = [math]::Round($clock.Elapsed.TotalSeconds, 1)
+    Write-Log "bootstrap finished in ${bootstrapSeconds}s; starting $runner one-job --wait"
+
+    $process = Start-Process -FilePath $runner `
+        -ArgumentList @('one-job', '--wait', '-c', (Join-Path $in 'config.yml')) `
+        -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog `
+        -NoNewWindow -PassThru
+    $null = $process.Handle   # keep the handle so ExitCode is readable after exit
+
+    # The runner logs this line when Forgejo hands it a job. Tell the host by
+    # creating a marker, so the host never has to read a log the runner holds open.
+    while (-not $process.WaitForExit(500)) {
+        if (-not $jobStarted -and (Select-String -Path $stdoutLog, $stderrLog -Pattern 'fetched one task' -Quiet -ErrorAction SilentlyContinue)) {
+            $jobStarted = $true
+            New-Item -ItemType File -Force -Path (Join-Path $out 'job-started') | Out-Null
+            Write-Log 'runner fetched a task'
+        }
+    }
+    $process.WaitForExit()
+    if (-not $jobStarted -and (Select-String -Path $stdoutLog, $stderrLog -Pattern 'fetched one task' -Quiet -ErrorAction SilentlyContinue)) {
+        $jobStarted = $true
+        New-Item -ItemType File -Force -Path (Join-Path $out 'job-started') | Out-Null
+    }
+    $exitCode = $process.ExitCode
+    Write-Log "runner exited with code $exitCode"
+}
+catch {
+    $failure = $_.Exception.Message
+    Write-Log "bootstrap failed: $failure"
+    $exitCode = 70
+}
+finally {
+    foreach ($log in $stdoutLog, $stderrLog) {
+        if (Test-Path -LiteralPath $log) {
+            [System.IO.File]::AppendAllText((Join-Path $out 'runner.log'), [System.IO.File]::ReadAllText($log), $utf8)
+        }
+    }
+    Write-Status -ExitCode $exitCode -JobStarted $jobStarted -BootstrapSeconds $bootstrapSeconds -Failure $failure
+}
+
+exit $exitCode

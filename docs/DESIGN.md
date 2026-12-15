@@ -184,18 +184,21 @@ sbx-runner install-task --user .\\sbx-runner   # Scheduled Task, §14 checklist 
 sbx-runner run                  # or let the task start it
 ```
 
-`register` stores the **registration token** (DPAPI-protected, machine scope)
-in `%ProgramData%\sbx-runner\` and validates reachability + Forgejo version.
+`register` stores a Forgejo **API token** (DPAPI-protected, machine scope) in
+`%ProgramData%\sbx-runner\credentials\` and validates reachability, the Forgejo
+version, and that the token can create and delete runners at the configured
+scope (see [configuration.md](configuration.md)). It is an API token rather than
+a registration token because the runner API takes one (§14.2).
 Labels and name come from `sbx-runner.yml`, mirroring `runner.labels` in the
 existing `config.yml` (labels are always `:host` *inside* the guest; the
 user-facing label names are unchanged so workflows need no edits).
 
-Per cycle, the host registers a **new ephemeral runner** using the registration
-token (`forgejo-runner register --ephemeral`, run on the host once per cycle,
-or the equivalent API call) and passes only the resulting runner
-uuid/token into the sandbox. Benefits:
+Per cycle, the host registers a **new ephemeral runner** with the Forgejo API
+(`POST .../actions/runners` with `ephemeral: true`, which returns the runner's
+id, uuid and token) and passes only the uuid and token into the sandbox.
+Nothing on the host needs the `forgejo-runner` binary. Benefits:
 
-- The long-lived registration token **never enters the guest**.
+- The long-lived API token **never enters the guest**.
 - A job that exfiltrates the guest token can run at most the one job
   Forgejo already assigned; the runner is deleted after that job.
 - No stale runners accumulate in the Forgejo UI.
@@ -214,7 +217,9 @@ Single module, `cmd/sbx-runner`, internal packages:
 | Package | Responsibility |
 |---|---|
 | `internal/config` | Load `sbx-runner.yml`; validate; defaults. |
-| `internal/forgejo` | Version check, ephemeral runner minting/deletion (shell out to `forgejo-runner register --ephemeral` first; API client later). |
+| `internal/forgejo` | API client: version check, ephemeral runner creation and deletion (§14.2). |
+| `internal/credential` | DPAPI machine-scope secret store for the API token. |
+| `internal/winacl` | Host file permissions through `icacls`. |
 | `internal/sandbox` | `SandboxDriver` interface + `wsb` implementation. |
 | `internal/supervisor` | State machine in §4.1, timeouts, backoff, signals. |
 | `internal/provision` | Build run dir, render guest `config.yml`, `bootstrap.ps1`, toolchain share layout, `tools.yml` manifest download + SHA-256 verify (§8.1). |
@@ -387,6 +392,8 @@ backend steps run as `NT AUTHORITY\SYSTEM`, not as the auto-signed-in
    `sandbox_setup_incomplete`; document and, if possible, script it.
 3. `one-job --wait` semantics: confirm it blocks until a job exists and
    exits with the job's result; confirm `--handle` use on Forgejo >= 15.
+   *Answered from upstream source (§14.2): it does not exit with the job's
+   result, and `--handle` is not needed.*
 4. Boot-to-ready time and the offline gap between jobs; measure `wsb start`
    to runner-online.
 5. `wsb exec` semantics: confirm it blocks until the guest process exits,
@@ -404,6 +411,7 @@ backend steps run as `NT AUTHORITY\SYSTEM`, not as the auto-signed-in
    (sandbox-mcp notes directory listing via shares is slow).
 8. Forgejo server version (>= 15) and whether Forgejo exposes an API to mint
    ephemeral runners without shelling out to `forgejo-runner register`.
+   *Answered (§14.2): v17.0.3, and yes, the API exists.*
 
 ## 11. Delivery plan
 
@@ -541,6 +549,8 @@ confirmed in Phase 0 (§10). F-numbers are referenced above.
   `MappedFolders` using the host `SYSTEM` account (S-1-5-18). Missing
   Read/Execute gives `0x80070005` at `wsb start`. Provisioning must set ACLs
   on `tools\`, `in\`, `out\`, `cache\` and every per-run dir.
+  *Not reproduced in an interactive session; see [wsb-findings.md](wsb-findings.md).
+  The provisioner sets the ACLs anyway.*
 - **F5. Config form.** Field notes use a `.wsb` file path with
   `<MappedFolders>`, `<VGpu>Disable`, `<Networking>Enable`,
   `<ClipboardRedirection>Disable`, `<AudioInput>/<VideoInput>Disable`,
@@ -558,3 +568,48 @@ confirmed in Phase 0 (§10). F-numbers are referenced above.
 - **F8. One-job mode.** The notes mention `one-job` or `daemon --once`;
   we verified `one-job` upstream, and `daemon --once` was not seen; use
   `one-job`.
+
+
+### 14.1 Observed `wsb` behaviour
+
+Verified on wsb 0.8.114.0 (2026-12-14). Full results, exit codes and open
+questions are in [wsb-findings.md](wsb-findings.md). Summary: `wsb exec`
+returns the guest exit code only in its JSON output, because `wsb.exe` itself
+exits 0 whatever the guest returned; killing the host-side `exec` does not
+stop the guest process; and `wsb start` takes an XML string.
+`internal/sandbox/wsb.go` implements this.
+
+
+### 14.2 Findings from the Forgejo API and upstream runner (verified 2026-12-15)
+
+Read from `https://git.bit13.com/swagger.v1.json` (Forgejo 17.0.3) and from
+the upstream runner source on `code.forgejo.org/forgejo/runner` (main).
+
+- **Runners are created with an API token, not a registration token.**
+  `POST /api/v1/admin/actions/runners`, `/orgs/{org}/actions/runners`,
+  `/repos/{owner}/{repo}/actions/runners` and `/user/actions/runners` take
+  `{"name", "description", "ephemeral"}` and return `{"id", "uuid", "token"}`.
+  `DELETE` on `.../runners/{id}` removes one. The registration-token endpoints
+  are deprecated since Forgejo 15. The same token therefore serves registration
+  and cleanup, and the host does not need `forgejo-runner` at all. The cost is a
+  more powerful credential than a registration token, which is why the scope
+  (instance, org or repo) should be as narrow as the jobs allow.
+- **`one-job` does not return the job's result.** After `--wait` fetches a task
+  and runs it, `Poll()` returns nil, so the process exits 0 whether the job
+  passed or failed (exit 2 only when there is no task and `--wait` is off).
+  Success or failure is only visible in Forgejo. The supervisor therefore never
+  treats the exit code as the job outcome.
+- **Job pick-up is logged**: `single task poller successfully fetched one task
+  from <url>`. Upstream log text is not a stable interface, so `bootstrap.ps1`
+  is the only place that matches it, and it tells the host by creating
+  `out\job-started`. If the wording changes, that one match changes.
+- **Credentials**: `server.connections.<name>` takes `url`, `uuid` and either
+  `token` or `token_url`. `token_url` supports `file:` URLs. The runner refuses
+  a connection given both in the config file and on the command line, so the
+  rendered `config.yml` carries the connection and `one-job` is run with only
+  `-c`. The token path is written as `file:///C:/sbx/in/token`. The
+  end-to-end test checks that the file is readable by the guest SYSTEM account
+  but cannot run the real runner, so the URL form itself is **unverified**
+  against upstream's file-URL parsing on Windows.
+- `--handle` asks for a specific job attempt (Forgejo 15 and newer) and is not
+  used: the sandbox takes whatever job Forgejo assigns it.

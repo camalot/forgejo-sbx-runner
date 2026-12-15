@@ -1,0 +1,366 @@
+# Host setup
+
+This guide takes a Windows host from a clean install to a sandboxed Forgejo
+runner. Work through the steps in order. Each step says what to check before
+moving on.
+
+## What works today
+
+Not every step in this guide is available yet. The status of each command:
+
+| Command | Status | Used in |
+| --- | --- | --- |
+| `sbx-runner config init` | available | step 7 |
+| `sbx-runner provision-tools` | available | step 8 |
+| `sbx-runner register` | available | step 9 |
+| `sbx-runner run` | **not built yet** | step 10 |
+| `sbx-runner install-task` | **not built yet** | step 10 |
+| `sbx-runner doctor` | **not built yet** | step 11 |
+
+Steps 1–9 can be completed and verified now. Steps 10 and 11 describe the
+planned behaviour, and this guide will be updated when they exist.
+
+## Before you start
+
+You need:
+
+- A Windows 11 Pro, Enterprise or Education machine (not Home, not Server),
+  build 26100 (version 24H2) or newer. Run `winver` to check.
+- Hardware virtualization enabled in firmware. If the host is itself a virtual
+  machine, nested virtualization must be exposed to it.
+- Administrator rights on the host, for steps 2–4, the directory part of step 7,
+  and the permissions section.
+- A Forgejo instance running version 15 or newer. Version 17 is the tested
+  version.
+- Network access from the host to the Forgejo instance over HTTPS.
+- Free disk space for the tool cache and the per-job sandbox disks. Size the
+  sandbox memory for your jobs (see step 7).
+- A Forgejo account that can manage runners at the scope you choose (step 5).
+
+Only one sandbox can run on a host at a time. Nothing else on the host may use
+Windows Sandbox while the runner is in service, including a developer opening
+it by hand.
+
+## Steps
+
+### 1. Check the Windows edition and build
+
+```powershell
+winver
+```
+
+Confirm the edition is Pro, Enterprise or Education, and the version is 24H2
+(build 26100) or later. Stop here if it is not.
+
+### 2. Enable virtualization
+
+Check that virtualization is on:
+
+```powershell
+(Get-CimInstance Win32_Processor).VirtualizationFirmwareEnabled
+```
+
+The result should be `True`. If it is `False`, enable Intel VT-x or AMD-V in the
+firmware settings and reboot. For a virtual machine host, expose nested
+virtualization from the hypervisor (for Hyper-V, run
+`Set-VMProcessor -VMName <name> -ExposeVirtualizationExtensions $true` with the
+VM powered off).
+
+### 3. Enable Windows Sandbox
+
+As an administrator:
+
+```powershell
+Enable-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM -All
+Restart-Computer
+```
+
+After the reboot, confirm the command-line tool is present and responds:
+
+```powershell
+wsb list --raw
+```
+
+The expected output is JSON with an empty list:
+
+```json
+{
+  "WindowsSandboxEnvironments": []
+}
+```
+
+If `wsb` is not found, open Windows Sandbox once from the Start menu so it
+installs, then run the check again. Whether this is required on a headless host
+has not been tested.
+
+### 4. Create the service account
+
+The runner must run as a dedicated local user. Do not use `SYSTEM`,
+`NetworkService`, or a domain administrator account.
+
+```powershell
+$password = Read-Host -AsSecureString "Password for sbx-runner"
+New-LocalUser -Name sbx-runner -Password $password -PasswordNeverExpires -Description "sbx-runner service account"
+```
+
+Keep the password somewhere safe. The planned Scheduled Task will store it
+(step 10).
+
+The rights `wsb.exe` needs to run for a non-interactive account are not yet
+verified (the design's spike 2). Check that the account can use `wsb` in step 6.
+
+### 5. Create the Forgejo API token
+
+sbx-runner creates one ephemeral runner per job through the Forgejo API. That
+needs an **API token** on the Forgejo account. A runner registration token will
+not work.
+
+Choose the scope first. It decides where runners are registered, and so which
+jobs this host can pick up:
+
+| Scope | Runners are registered for | The token's account needs |
+| --- | --- | --- |
+| `repo` | one repository | permission to manage that repository's Actions runners |
+| `org` | one organization | permission to manage that organization's Actions runners |
+| `instance` | every repository on the instance | site administrator rights |
+
+Forgejo itself decides who may manage runners at each level. If the verification
+in step 9 fails with an authorization error, check the account's permissions.
+
+Use the narrowest scope that serves your jobs. A token that manages runners can
+register runners that pick up any job at its scope, so treat it as a powerful
+credential.
+
+Create the token in Forgejo:
+
+1. Sign in to Forgejo as the account that will own the token.
+2. Open **Settings → Applications** (the label may differ slightly by version).
+3. Under **Generate New Token**, enter a name such as `sbx-runner <hostname>`.
+4. Select the permissions that let the token manage Actions runners at your
+   scope. The spec for this Forgejo version does not list the exact scope
+   names, so confirm them on your instance. Choose only what is needed.
+5. Generate the token and copy it immediately. Forgejo shows it once.
+
+Keep the token in your clipboard or a password manager. You will paste it in
+step 9. Do not paste it into a shell command or save it in a shared location.
+
+### 6. Prepare the service account
+
+Sign in once as `sbx-runner` so that its profile is created and the Windows
+Sandbox first-run setup can complete. From the host, run a shell as that
+account:
+
+```powershell
+runas /user:.\sbx-runner powershell
+```
+
+In that shell, check that `wsb` works for this account:
+
+```powershell
+wsb list --raw
+```
+
+The output should be the same JSON as in step 3. If you see an access error or
+a message about sandbox setup being incomplete, run this once from the same
+shell, which starts a sandbox with networking disabled and then stops it:
+
+```powershell
+$id = (wsb start --raw --config "<Configuration><Networking>Disable</Networking></Configuration>" | ConvertFrom-Json).Id
+wsb stop --raw --id $id
+```
+
+The first-run behaviour has not been tested with the service account.
+
+Every setup command in steps 7–9 must run as `sbx-runner`. The credential store
+and the tool cache are readable only by the account that wrote them, so a
+command run as another user would leave the service unable to read them.
+
+### 7. Create the configuration file
+
+The data directory defaults to `C:\ProgramData\sbx-runner`. Create it from an
+administrator shell, and let the service account write to it:
+
+```powershell
+New-Item -ItemType Directory -Force C:\ProgramData\sbx-runner | Out-Null
+icacls C:\ProgramData\sbx-runner /grant "sbx-runner:(OI)(CI)M"
+```
+
+Then, in the `sbx-runner` shell from step 6, create the configuration file:
+
+```powershell
+sbx-runner config init `
+  --forgejo.instance https://forgejo.example `
+  --forgejo.scope repo `
+  --forgejo.owner acme `
+  --forgejo.repo widgets `
+  --forgejo.labels windows-latest `
+  --output C:\ProgramData\sbx-runner\sbx-runner.yml
+```
+
+Use `--forgejo.scope instance` (no owner or repo) or `--forgejo.scope org`
+(with `--forgejo.owner` only) to match step 5.
+
+Review the file before continuing. Check these values:
+
+- `forgejo.instance`: the base URL of your Forgejo, with `https://`.
+- `forgejo.labels`: the labels workflows use in `runs-on`. The sandbox serves
+  only these labels. Jobs that need a GPU stay on a different runner.
+- `sandbox.network`: `nat`. `restricted` is refused until the guest firewall
+  policy exists.
+- `sandbox.memory_in_mb`: optional. Leave it unset to use the platform default.
+  Set it if jobs need more memory than that default.
+- `timeouts.job`, `timeouts.max_idle`, `timeouts.boot`: the defaults are 3
+  hours, 30 minutes and 2 minutes.
+
+Every later command reads this file with `--config`, so keep it in a fixed
+location:
+
+```powershell
+sbx-runner --config C:\ProgramData\sbx-runner\sbx-runner.yml version
+```
+
+If you do not pass `--config`, the command looks in the current directory and
+then in the user config directory of the account running it, which differs
+between accounts.
+
+### 8. Provision the tools
+
+Each sandbox starts from a clean Windows image. Everything a job needs must be
+listed in `tools.yml`. At minimum, the guest needs:
+
+- `forgejo-runner.exe`, pinned to one version. Use the release you have
+  checked, not "latest". The existing setup takes it from
+  `Crown0815/Forgejo-runner-windows-builder`.
+- `git`, for checkouts.
+- `pwsh` (PowerShell 7).
+- Node LTS, needed by JavaScript actions such as `actions/checkout`.
+
+For each tool, get the file, check its publisher's SHA-256 checksum, and
+compute the hash yourself:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\forgejo-runner-windows-amd64.exe
+```
+
+Write `C:\ProgramData\sbx-runner\tools.yml` with one entry per tool. The format,
+kinds and profiles are in [tools.md](tools.md). Then download and verify them
+into the cache, as `sbx-runner`:
+
+```powershell
+sbx-runner --config C:\ProgramData\sbx-runner\sbx-runner.yml provision-tools
+```
+
+Run it again whenever you change `tools.yml`. Files that already match their
+hash are not downloaded again. A hash mismatch stops the command and leaves
+nothing in the cache for that tool.
+
+### 9. Register the token
+
+In the `sbx-runner` shell, write the token to a temporary file in that account's
+profile, which other standard users cannot read by default. Paste the token where the
+placeholder is:
+
+```powershell
+Set-Content -Path "$env:USERPROFILE\forgejo-token.txt" -Value "<paste token here>" -NoNewline
+```
+
+Then check the Forgejo connection, verify the token, and store it:
+
+```powershell
+sbx-runner --config C:\ProgramData\sbx-runner\sbx-runner.yml register --token-file "$env:USERPROFILE\forgejo-token.txt"
+```
+
+The command:
+
+1. Checks that Forgejo is reachable and version 15 or newer.
+2. Creates a test runner and deletes it again. This proves the token can manage
+   runners at the scope you chose. It leaves nothing behind when it succeeds.
+3. Stores the token, encrypted with DPAPI, under
+   `C:\ProgramData\sbx-runner\credentials`.
+
+A successful run prints `Verified` and `Stored`. Then delete the plain-text
+token file immediately:
+
+```powershell
+Remove-Item "$env:USERPROFILE\forgejo-token.txt"
+```
+
+If step 2 fails, read the message before you retry. A rejected token usually
+means the scope is wrong or the account cannot manage runners at that scope.
+If the message says a runner was left behind, it gives the runner's id. Delete
+that runner in Forgejo's Actions runner settings for your scope (repository,
+organization, or site administration).
+
+### 10. Install the service (planned)
+
+Not built yet. The planned design is:
+
+- `sbx-runner install-task` creates a Scheduled Task that starts `sbx-runner
+  run` at boot, 30 seconds after startup, as `sbx-runner`.
+- The task is set to run whether or not the user is logged on. It stores the
+  password from step 4, so do not choose "Do not store password".
+- The task does not start a second instance while one is running, and it has no
+  three-day time limit.
+
+Until these exist, `sbx-runner run` cannot be used, so the host will not pick
+up jobs.
+
+### 11. Check the host (planned)
+
+Not built yet. `sbx-runner doctor` is planned to check the Windows build and
+edition, the feature, virtualization, `wsb` access for the service account, a
+readiness test of the sandbox, the tool cache, Forgejo reachability and version,
+and free disk space.
+
+## Permissions to check
+
+sbx-runner restricts the folders it creates itself:
+
+- `credentials\` allows only the account that ran `register` and SYSTEM.
+- `toolcache\` allows only the account that ran `provision-tools` and SYSTEM
+  (read-only for SYSTEM).
+- Each run directory under `runs\` allows only the same account and SYSTEM.
+
+`C:\ProgramData\sbx-runner` itself is not restricted yet. Restrict it by hand
+to the service account, SYSTEM and Administrators, so that other users cannot
+list or read it:
+
+```powershell
+$dir = "C:\ProgramData\sbx-runner"
+icacls $dir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "sbx-runner:(OI)(CI)F"
+```
+
+Then check that the sandbox still starts after the change. SYSTEM needs read
+access to every folder mapped into the sandbox.
+
+Do not put signing keys, certificates or other secrets in the tool cache or the
+data directory. The sandbox can read them, and so can anyone running as
+administrator in the guest.
+
+## Troubleshooting
+
+| Message | Cause | Fix |
+| --- | --- | --- |
+| `forgejo.scope is required` | the configuration file has no scope | set `forgejo.scope` (step 7) |
+| `Forgejo ... is too old` | Forgejo is older than version 15 | upgrade Forgejo to 15 or newer |
+| `verify the API token` (401 or 403) | the token lacks permission at this scope | create a token with the needed permissions (step 5) |
+| `left behind` | the test runner was created but not deleted | delete the runner id shown in the message (step 9) |
+| `not in the tool cache` | `provision-tools` has not run for that tool | run `provision-tools` (step 8) |
+| `sha256 mismatch` | the file differs from the hash in `tools.yml` | re-download from the publisher, check the checksum, and correct the hash |
+| `0x80070002` when starting the sandbox | a mapped folder does not exist | create the folder, or remove the mapping |
+| `CO_E_APPSINGLEUSE` (exit 246) | another sandbox is running | stop it with `wsb list --raw` and `wsb stop --id <id>` |
+| `restricted is not implemented` | `sandbox.network: restricted` is set | set `sandbox.network: nat` |
+
+## Checklist
+
+- [ ] Windows edition and build confirmed (step 1)
+- [ ] Virtualization enabled (step 2)
+- [ ] Windows Sandbox feature enabled and `wsb list --raw` works (step 3)
+- [ ] Service account `sbx-runner` created (step 4)
+- [ ] Forgejo API token created at the chosen scope (step 5)
+- [ ] `wsb list --raw` works as `sbx-runner` (step 6)
+- [ ] `sbx-runner.yml` created and reviewed (step 7)
+- [ ] `tools.yml` written, and `provision-tools` succeeds (step 8)
+- [ ] `register` prints `Verified` and `Stored`, and the plain-text token file is deleted (step 9)
+- [ ] `C:\ProgramData\sbx-runner` restricted (permissions section)
+- [ ] Service installed and `doctor` passes (steps 10–11, when available)

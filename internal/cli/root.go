@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/camalot/forgejo-sbx-runner/internal/config"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -30,9 +31,17 @@ func Execute() error {
 	return newRootCommand().Execute()
 }
 
+// app carries state shared between the root command and its subcommands.
+type app struct {
+	// cfg is the decoded configuration. It is set by the root command's
+	// PersistentPreRunE, so subcommands can read it from RunE.
+	cfg config.Config
+}
+
 func newRootCommand() *cobra.Command {
 	v := viper.New()
 	var cfgFile string
+	a := &app{}
 
 	cmd := &cobra.Command{
 		Use:           appName,
@@ -41,7 +50,15 @@ func newRootCommand() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			return loadConfig(v, cfgFile)
+			if err := loadConfig(v, cfgFile); err != nil {
+				return err
+			}
+			cfg, err := config.Decode(v)
+			if err != nil {
+				return err
+			}
+			a.cfg = cfg
+			return nil
 		},
 	}
 
@@ -49,6 +66,9 @@ func newRootCommand() *cobra.Command {
 	cmd.PersistentFlags().String("log-level", "info", "log level: debug, info, warn, error")
 	cobra.CheckErr(v.BindPFlag("log-level", cmd.PersistentFlags().Lookup("log-level")))
 
+	cmd.AddCommand(newConfigCommand())
+	cmd.AddCommand(newRegisterCommand(a))
+	cmd.AddCommand(newProvisionToolsCommand(a))
 	cmd.AddCommand(newVersionCommand())
 	return cmd
 }
