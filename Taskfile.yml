@@ -1,0 +1,211 @@
+---
+version: '3'
+
+vars:
+  GITHUB_TOKEN_NAME: GITHUB_TOKEN
+  CAMALOT_ACTIONS_VERSION: heads/main
+
+dotenv:
+  - .secrets
+  - .env
+
+includes:
+  codeql:
+    taskfile: 'https://raw.githubusercontent.com/camalot/actions/refs/{{.CAMALOT_ACTIONS_VERSION}}/smells/codeql/Taskfile.yml'
+    flatten: true
+    internal: true
+
+tasks:
+  default:
+    silent: true
+    desc: List the available tasks
+    cmds:
+      - task --list
+
+  # --- CI parity -----------------------------------------------------------
+  # Each task below mirrors one job/step in .github/workflows/ci.yml so a
+  # failure shows up locally instead of for the first time in Actions. Keep
+  # the two in sync when either changes.
+
+  require-xget:
+    silent: true
+    internal: true
+    desc: Ensure xget is installed in the system PATH
+    cmds:
+      - command -v xget >/dev/null 2>&1 || { echo "xget is required but not installed"; exit 1; }
+
+  tools:
+    internal: true
+    deps:
+      - require-xget
+    desc: Install the CI tools
+    cmds:
+      - task: tools:typos
+      - task: tools:golangci
+      - task: tools:govulncheck
+      - task: tools:git-cliff
+
+  tools:golangci:
+    internal: true
+    desc: Install golangci-lint into GOBIN
+    status:
+      - command -v golangci-lint >/dev/null 2>&1
+    cmds:
+      - go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
+
+  tools:govulncheck:
+    internal: true
+    desc: Install govulncheck into GOBIN
+    status:
+      - command -v govulncheck >/dev/null 2>&1
+    cmds:
+      - go install golang.org/x/vuln/cmd/govulncheck@latest
+
+  tools:typos:
+    internal: true
+    deps:
+      - require-xget
+    desc: Install typos into ~/.local/bin
+    status:
+      - command -v typos >/dev/null 2>&1
+    cmds:
+      - xget install crate-ci/typos --to ~/.local/bin/ --non-interactive
+
+  tools:git-cliff:
+    internal: true
+    deps:
+      - require-xget
+    desc: Install git-cliff into ~/.local/bin
+    status:
+      - command -v git-cliff >/dev/null 2>&1
+    cmds:
+      - xget install orhun/git-cliff --to ~/.local/bin/ --non-interactive
+
+  typos:check:
+    desc: 'CI job "typos": check for typos'
+    deps:
+      - tools:typos
+    cmds:
+      - typos
+
+  tidy:
+    desc: go mod tidy
+    cmds:
+      - go mod tidy
+
+  tidy:check:
+    desc: 'CI job "lint": fail if go mod tidy would change go.mod/go.sum'
+    cmds:
+      - go mod tidy -diff
+
+  lint:
+    desc: 'CI job "lint": golangci-lint'
+    deps:
+      - tools:golangci
+    cmds:
+      - golangci-lint run ./...
+
+  lint-linux:
+    desc: Run golangci-lint with Linux build selection (matches Ubuntu CI from Windows)
+    deps:
+      - tools:golangci
+    env:
+      GOOS: linux
+    cmds:
+      - golangci-lint run ./...
+
+  vet:
+    desc: 'CI job "vet-and-vuln": go vet'
+    cmds:
+      - go vet ./...
+
+  vuln:
+    desc: 'CI job "vet-and-vuln": govulncheck'
+    deps:
+      - tools:govulncheck
+    cmds:
+      - govulncheck ./...
+
+  codeql:
+    silent: false
+    desc: Run CodeQL analysis locally
+    cmds:
+      - task: codeql:actions:.
+      - task: codeql:go:.
+
+  fmt:check:
+    silent: true
+    desc: Fail if any file is not gofmt-clean
+    cmds:
+      # gofmt -l exits 0 even when it lists files, so turn any output into a failure.
+      - |
+        unformatted="$(gofmt -l .)"
+        if [ -n "$unformatted" ]; then
+          echo "not gofmt-clean:"
+          echo "$unformatted"
+          exit 1
+        fi
+
+  test:
+    desc: 'CI job "test": build + full test suite with coverage'
+    cmds:
+      - go build ./...
+      - go test ./... -coverprofile=coverage.out
+
+  race:
+    silent: true
+    desc: Race detector (needs cgo + a C toolchain)
+    env:
+      CGO_ENABLED: "1"
+    cmds:
+      # -race requires cgo; skip loudly on dev boxes without a C compiler.
+      - |
+        cc="$(go env CC)"
+        if ! command -v "$cc" >/dev/null 2>&1; then
+          echo "skipping race detector: no C compiler ('$cc') on PATH"
+          exit 0
+        fi
+        go test ./... -race
+
+  build:
+    desc: Build the sbx-runner binary into bin/
+    cmds:
+      - go build -o bin/sbx-runner.exe ./cmd/sbx-runner
+
+  build-snapshot:
+    desc: 'CI job "build-snapshot": goreleaser snapshot of every target'
+    vars:
+      GORELEASER_CURRENT_TAG:
+        sh: git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null || echo v0.0.0
+    env:
+      GORELEASER_CURRENT_TAG: '{{.GORELEASER_CURRENT_TAG}}'
+    cmds:
+      - goreleaser build --snapshot --clean
+
+  changelog:
+    desc: Preview unreleased changelog entries
+    deps:
+      - tools:git-cliff
+    cmds:
+      - git-cliff --config cliff.toml --unreleased
+
+  release:dry-run:
+    desc: Build the release and render the scoop manifest into dist/ without publishing anything
+    env:
+      SBX_RUNNER_DRY_RUN: "true"
+    cmds:
+      - goreleaser release --clean --skip=validate,announce,sign,sbom
+      - echo "--- dist/scoop/sbx-runner.json ---"
+      - cat dist/scoop/sbx-runner.json
+
+  ci:
+    desc: Run every check the ci.yml workflow runs, in the same order
+    cmds:
+      - task: typos:check
+      - task: tidy:check
+      - task: lint
+      - task: vet
+      - task: vuln
+      - task: fmt:check
+      - task: test
+      - task: build-snapshot

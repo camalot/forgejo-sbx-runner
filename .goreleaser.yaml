@@ -1,0 +1,85 @@
+version: 2
+
+project_name: sbx-runner
+metadata:
+  mod_timestamp: "{{ .CommitTimestamp }}"
+
+release:
+  prerelease: auto
+  # SBX_RUNNER_DRY_RUN=true builds everything and writes the package manifests to
+  # dist/ without creating a GitHub release or pushing to the scoop bucket.
+  disable: '{{ if eq (envOrDefault "SBX_RUNNER_DRY_RUN" "false") "true" }}true{{ else }}false{{ end }}'
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  # Windows only: the runner drives Windows Sandbox (wsb.exe) on a Windows host.
+  - id: sbx-runner
+    main: ./cmd/sbx-runner
+    binary: sbx-runner
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X github.com/camalot/forgejo-sbx-runner/internal/cli.version={{.Version}}
+      - -X github.com/camalot/forgejo-sbx-runner/internal/cli.commit={{.ShortCommit}}
+      - -X github.com/camalot/forgejo-sbx-runner/internal/cli.date={{.Date}}
+
+archives:
+  - id: sbx-runner
+    formats: [zip]
+    wrap_in_directory: false
+    files:
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+signs:
+  - cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args:
+      - sign-blob
+      - "--bundle=${signature}"
+      - "${artifact}"
+      - "--yes"
+    artifacts: checksum
+    output: true
+
+sboms:
+  - id: sbx-runner-sbom
+    artifacts: archive
+
+snapshot:
+  version_template: "{{ .Version }}-SNAPSHOT-{{.ShortCommit}}"
+
+# https://goreleaser.com/customization/publish/scoop/
+scoops:
+  - repository:
+      owner: camalot
+      name: scoop
+      branch: main
+      token: '{{ .Env.SBX_RUNNER_APP_TOKEN }}'
+    skip_upload: '{{ if eq (envOrDefault "SBX_RUNNER_DRY_RUN" "false") "true" }}true{{ else }}auto{{ end }}'
+    url_template: "https://github.com/camalot/forgejo-sbx-runner/releases/download/{{ .Tag }}/{{ .ArtifactName }}"
+    commit_msg_template: "chore(scoop): update manifest {{ .ProjectName }}@{{ .Version }}"
+    homepage: https://github.com/camalot/forgejo-sbx-runner
+    description: Runs Forgejo Actions jobs inside disposable Windows Sandboxes.
+    commit_author:
+      name: '{{ envOrDefault "SBX_RUNNER_BOT_NAME" "goreleaserbot" }}'
+      email: '{{ envOrDefault "SBX_RUNNER_BOT_EMAIL" "bot@goreleaser.com" }}'
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"

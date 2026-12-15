@@ -1,0 +1,31 @@
+# NOTE: typos only reads typos.toml / _typos.toml / .typos.toml (not YAML).
+[files]
+extend-exclude = [
+  "go.mod",
+  "go.sum",
+  "CHANGELOG.md",
+  "*_test.go",
+  ".reference/**",
+]
+ignore-hidden = true
+ignore-files = true
+ignore-dot = true
+ignore-vcs = true
+ignore-global = true
+ignore-parent = true
+
+[default]
+binary = false
+check-filename = true
+check-file = true
+unicode = true
+locale = "en"
+extend-ignore-re = []
+extend-ignore-identifiers-re = []
+extend-ignore-words-re = []
+
+[default.extend-words]
+# <typo> = "<correction>"
+
+[default.extend-identifiers]
+# <typo> = "<correction>"
