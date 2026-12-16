@@ -268,3 +268,50 @@ func TestValidateSourceRules(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultManifestShipsUnzipAndZipAsPinnedMSYS2Packages(t *testing.T) {
+	m, err := ParseManifest(DefaultManifest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]int{}
+	for i, tool := range m.Tools {
+		byName[tool.Name] = i
+	}
+	for _, name := range []string{"unzip", "zip"} {
+		i, ok := byName[name]
+		if !ok {
+			t.Errorf("default manifest has no %s", name)
+			continue
+		}
+		tool := m.Tools[i]
+		if tool.Kind != KindScript || !strings.HasPrefix(tool.Source, "https://repo.msys2.org/") || len(tool.SHA256) != 64 ||
+			!strings.Contains(tool.Install, "tar.exe") || !strings.Contains(tool.Install, `C:\tools\git`) {
+			t.Errorf("%s = %+v, want a pinned MSYS2 package unpacked into the git tool directory", name, tool)
+		}
+		if i < byName["git"] {
+			t.Errorf("%s must be installed after git, which provides the MSYS runtime and the directory", name)
+		}
+	}
+}
+
+func TestDefaultManifestShipsTheHTTPClientsAsPinnedZips(t *testing.T) {
+	m, err := ParseManifest(DefaultManifest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]Tool{}
+	for _, tool := range m.Tools {
+		byName[tool.Name] = tool
+	}
+	for name, pathAdd := range map[string]string{"curl": `curl-8.24.0_1-win64-mingw\bin`, "wget": "."} {
+		tool, ok := byName[name]
+		if !ok {
+			t.Errorf("default manifest has no %s", name)
+			continue
+		}
+		if tool.Kind != KindZip || tool.Source == "" || len(tool.SHA256) != 64 || len(tool.PathAdd) != 1 || tool.PathAdd[0] != pathAdd {
+			t.Errorf("%s = %+v, want a pinned zip source with path_add %q", name, tool, pathAdd)
+		}
+	}
+}

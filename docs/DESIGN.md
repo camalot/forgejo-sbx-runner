@@ -660,7 +660,7 @@ commands named in §5, §11 and D6 (same behaviour, new names, one verb set for 
 | Forgejo is reachable and >= 15 | Fails with the Forgejo error. |
 | Forgejo accepts the token for the configured scope | The check creates and deletes one runner. HTTP 401/403 fails: run `sbx-runner register` with a token that can manage runners. |
 
-`run` does not download tools; `tools sync` does. A missing cache file is reported by the provisioner at boot.
+After the Forgejo checks, `run` fills the tool cache itself: it downloads every tool in the selected profiles that is missing or does not match its pinned hash (what `tools sync` does) and logs each download. A tool that cannot be fetched stops `run` and names `tools sync` to retry, because booting sandboxes without their tools would only fail every cycle. A complete cache costs only the hash check.
 `sbx-runner help` lists the setup steps to reach `run`.
 
 ### 15.2 Commands

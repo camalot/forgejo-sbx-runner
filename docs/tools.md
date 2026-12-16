@@ -35,13 +35,29 @@ cycle before a sandbox is booted, with a message pointing at
 when the release was made:
 
 `forgejo-runner` (the runner, from `Crown0815/Forgejo-runner-windows-builder`),
-`git`, `node`, `yq` and `jq`. `node` is the nodejs.org zip (a plain `source:`
-URL with a pinned hash) rather than winget's MSI, because extracting a zip takes
-seconds and the MSI took about 135 s in the sandbox. `tools update` does not
-manage it: to bump it, change the version in the URL and in `path_add`, and
-take the new hash from `SHASUMS256.txt` on nodejs.org. PowerShell 7 is not in the list: winget's default
-package for it is an MSIX, which cannot be installed in the sandbox (no Store,
-no per-user packages). Add it from an MSI or zip source if you need it.
+`git`, `node`, `curl`, `wget`, `unzip`, `zip`, `yq` and `jq`. PowerShell 7 is not
+in the list: winget's default package for it is an MSIX, which cannot be
+installed in the sandbox (no Store, no per-user packages). Add it from an MSI or
+zip source if you need it.
+
+Several of these are plain `source:` URLs with a pinned hash, which `tools update`
+does not manage. To bump one, change the version in its URL (and `path_add`) and
+recompute the hash:
+
+- `git` is PortableGit, a self-extracting archive from github.com/git-for-windows/git,
+  not MinGit, so `shell: bash` steps have `bash`, `bzip2`, `grep`, `gzip`, `sed` and the
+  coreutils (in `usr\bin`, which Git bash finds; they are not on PATH for `pwsh` or
+  `cmd` steps). Take the hash from the release page.
+- `node` is the nodejs.org zip, not winget's MSI: extracting a zip takes seconds and
+  the MSI took about 135 s in the sandbox. Take the hash from `SHASUMS256.txt`.
+- `curl` and `wget` are zips; curl.se publishes no checksum for its Windows zips, so
+  the pinned hash was computed from the download.
+- `unzip` and `zip` are MSYS2 packages (Info-ZIP 6.0 and 3.0, with the distribution's
+  patches). They are unpacked into the git tool directory, so `shell: bash` steps
+  find them in `/usr/bin`. They use the MSYS runtime that PortableGit ships and
+  Windows' built-in `tar.exe`, which reads the `.zst` packages, and they run after
+  `git`. For a newer version take the file name from repo.msys2.org/msys/x86_64/.
+  There is no `unrar`: the maintained option is 7-Zip, which is not in the defaults.
 
 The defaults will change between releases. They are never applied to an existing
 file: run `tools diff` after upgrading to see what is new, and copy entries over

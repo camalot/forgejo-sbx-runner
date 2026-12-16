@@ -6,7 +6,7 @@ building and why, and this file says where we are. **Update it at the end of
 every working session and whenever a decision, a blocker or the next step
 changes.** Keep it short; delete what is no longer true instead of appending.
 
-Last updated: 2026-12-15 (Node zip measured; runner-flow.md added)
+Last updated: 2026-12-15 (unzip and zip as MSYS2 packages; GnuWin32 tools removed)
 
 ## Where we are
 
@@ -98,7 +98,7 @@ Forgejo job inside a real sandbox yet.
   `one-job` never declares labels and the create API has no labels field. Fixed
   by declaring them from the host (DESIGN.md §14.2). Not yet confirmed that a
   queued job is then picked up and run: that is the next thing to try.
-- **Offline gap (fixed, measured 2026-12-15).** Node as a pinned zip installs in 6.5 s (was 135 s). Bootstrap takes about 28 s (git 20 s of it); a runner polls about 38 s after registering. Remaining candidates if more is needed: a portable Git zip instead of the installer, or fewer default tools. See [runner-flow.md](runner-flow.md).
+- **Offline gap (fixed, measured 2026-12-15).** Node as a pinned zip installs in 6.5 s (was 135 s). Bootstrap takes about 28 s (git 20 s of it); a runner polls about 38 s after registering. Git is now PortableGit (bash included; 19.5 s to extract on the dev host, not yet timed in a sandbox), which is no faster than the installer was. See [runner-flow.md](runner-flow.md).
 
 - `forgejo.scope` now defaults to `instance` (decided by the owner); tests and
   docs/configuration.md were updated to match.

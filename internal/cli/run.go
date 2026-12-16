@@ -26,7 +26,7 @@ func newRunCommand(a *app) *cobra.Command {
 			"(Ctrl+C or a termination signal), finishing the teardown of the current cycle first.\n\n" +
 			"At startup it stops any sandbox left over from a crash and deletes leftover run directories,\n" +
 			"because Windows Sandbox allows one instance per host. That includes a sandbox started by hand;\n" +
-			"pass --no-cleanup to refuse instead. Run `" + appName + " register` and `" + appName + " tools sync` first.",
+			"pass --no-cleanup to refuse instead. Run `" + appName + " register` first; it creates the default tools.yml and downloads the tools if they are missing.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
@@ -69,6 +69,9 @@ func runSupervisor(ctx context.Context, a *app, logOut io.Writer, noCleanup bool
 	}
 	if err := client.VerifyAccess(ctx); err != nil {
 		return fmt.Errorf("verify the API token (scope %s): %w", describeScope(cfg), explainTokenError(err))
+	}
+	if err := ensureToolCache(ctx, a, log); err != nil {
+		return err
 	}
 
 	prov, err := a.newProvisioner(cfg)

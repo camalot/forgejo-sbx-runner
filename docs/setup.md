@@ -232,8 +232,11 @@ versions and hashes:
 | Tool | From | Why |
 | --- | --- | --- |
 | `forgejo-runner` | xget, `Crown0815/Forgejo-runner-windows-builder` | the runner itself |
-| `git` | winget, `Git.Git` | checkouts |
+| `git` | PortableGit from github.com/git-for-windows (pinned URL and hash) | checkouts, and `bash` for `shell: bash` steps |
 | `node` | nodejs.org zip (pinned URL and hash) | JavaScript actions such as `actions/checkout` |
+| `curl` | curl.se Windows zip (pinned URL and hash) | HTTP transfers in steps |
+| `wget` | eternallybored.org zip (pinned URL and hash) | HTTP transfers in steps |
+| `unzip`, `zip` | MSYS2 packages (pinned URLs and hashes), unpacked into the git directory | archives in `shell: bash` steps |
 | `yq` | winget, `MikeFarah.yq` | YAML processing |
 | `jq` | xget, `jqlang/jq` | JSON processing |
 
@@ -319,7 +322,7 @@ It creates one ephemeral runner in Forgejo per job, boots a sandbox for it, and
 destroys the sandbox afterwards. Before it starts, `run` checks the config file, the stored API
 token (it also asks Forgejo to accept it) and `tools.yml`: it says which command to run when the
 config or token is missing or rejected, and writes the default `tools.yml` when there is none. It
-does not download tools; run `tools sync` for that. It logs to standard error (`--log-level debug`
+also downloads any tool missing from the tool cache (`tools sync` does the same ahead of time). It logs to standard error (`--log-level debug`
 for more) and stops cleanly on Ctrl+C, after tearing down the current sandbox.
 
 What you will see, per cycle:
@@ -411,7 +414,7 @@ administrator in the guest.
 | `Forgejo ... is too old` | Forgejo is older than version 15 | upgrade Forgejo to 15 or newer |
 | `verify the API token` (401 or 403) | the token lacks permission at this scope | create a token with the needed permissions (step 5) |
 | `left behind` | the test runner was created but not deleted | delete the runner id shown in the message (step 9) |
-| `not in the tool cache` | `tools sync` has not run for that tool | run `tools sync` (step 8) |
+| `not in the tool cache` | the cache was deleted or changed while `run` was going | restart `run`, which refills it, or run `tools sync` (step 8) |
 | `winget is not installed` | a winget tool needs `tools sync` or `tools update` on this host | install App Installer from the Microsoft Store, or use a `source:` URL for that tool |
 | `install xget ...` fails | no route to GitHub, or the download does not match the pinned hash | fix network access, or set `SBX_RUNNER_XGET` to an xget you trust |
 | `sha256 mismatch` | the file differs from the hash in `tools.yml` | re-download from the publisher, check the checksum, and correct the hash |

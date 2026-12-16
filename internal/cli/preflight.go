@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -94,4 +96,46 @@ func explainTokenError(err error) error {
 		return fmt.Errorf("the stored API token was rejected by Forgejo (HTTP %d): run `%s register` with a token that can manage runners: %w", he.Status, appName, err)
 	}
 	return err
+}
+
+// ensureToolCache makes sure every tool in the selected profiles is in the tool
+// cache, downloading what is missing or does not match its pinned hash. A cache
+// that is already complete costs only the hash check. A tool that cannot be
+// fetched stops `run`: booting sandboxes that cannot install their tools would
+// only fail every cycle.
+func ensureToolCache(ctx context.Context, a *app, log *slog.Logger) error {
+	cfg := a.cfg
+	manifest, err := provision.LoadManifest(cfg.ToolsManifestPath())
+	if err != nil {
+		return manifestError(cfg.ToolsManifestPath(), err)
+	}
+	tools := manifest.Select(cfg.Tools.Profiles)
+	if len(tools) == 0 {
+		return fmt.Errorf("no tools in profiles %v in %s", cfg.Tools.Profiles, cfg.ToolsManifestPath())
+	}
+	cache := cfg.ToolCacheDir()
+	if err := os.MkdirAll(cache, 0o750); err != nil {
+		return fmt.Errorf("create tool cache: %w", err)
+	}
+	if err := provision.ProtectToolCache(cache, nil); err != nil {
+		return err
+	}
+
+	source := a.source()
+	fetch := func(ctx context.Context, t provision.Tool, dst io.Writer) error {
+		log.Info("downloading tool", "tool", t.Name, "version", t.Version, "from", t.Describe())
+		return source.Fetch(ctx, t, dst)
+	}
+	results, err := provision.SyncTools(ctx, cache, tools, fetch)
+	if err != nil {
+		return fmt.Errorf("prepare the tool cache (retry with `%s tools sync`): %w", appName, err)
+	}
+	downloaded := 0
+	for _, r := range results {
+		if r.Downloaded {
+			downloaded++
+		}
+	}
+	log.Info("tool cache ready", "tools", len(results), "downloaded", downloaded, "dir", cache)
+	return nil
 }

@@ -98,6 +98,7 @@ func (fakeProvisioner) Finish(context.Context, provision.Run) (provision.Report,
 
 func testApp(d *fakeDriver) *app {
 	return &app{
+		newSource:      func() provision.Updater { return fakeSource{content: map[string]string{"t": "a"}} },
 		newDriver:      func(config.Config) sandboxDriver { return d },
 		newProvisioner: func(config.Config) (provision.Provisioner, error) { return fakeProvisioner{}, nil },
 	}
@@ -125,7 +126,7 @@ func execute(t *testing.T, ctx context.Context, a *app, args ...string) (string,
 func TestRunRunsACycleThenStopsOnCancel(t *testing.T) {
 	f := newFakeForgejo(t)
 	cfg, data := writeConfig(t, f.URL)
-	storeToken(t, data, "good-token")
+	readyHost(t, data, "good-token")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -158,7 +159,7 @@ func TestRunRunsACycleThenStopsOnCancel(t *testing.T) {
 func TestRunCleansUpLeftoversAtStartup(t *testing.T) {
 	f := newFakeForgejo(t)
 	cfg, data := writeConfig(t, f.URL)
-	storeToken(t, data, "good-token")
+	readyHost(t, data, "good-token")
 	if err := os.MkdirAll(filepath.Join(data, "runs", "stale", "in"), 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +182,7 @@ func TestRunCleansUpLeftoversAtStartup(t *testing.T) {
 func TestRunNoCleanupRefusesWhenASandboxIsRunning(t *testing.T) {
 	f := newFakeForgejo(t)
 	cfg, data := writeConfig(t, f.URL)
-	storeToken(t, data, "good-token")
+	readyHost(t, data, "good-token")
 
 	d := &fakeDriver{running: []sandbox.Handle{{ID: "orphan"}}}
 	_, err := execute(t, context.Background(), testApp(d), "--config", cfg, "run", "--no-cleanup")
@@ -225,7 +226,7 @@ func TestRunFailsFastWhenForgejoIsTooOld(t *testing.T) {
 	f := newFakeForgejo(t)
 	f.version = "14.0.0"
 	cfg, data := writeConfig(t, f.URL)
-	storeToken(t, data, "good-token")
+	readyHost(t, data, "good-token")
 
 	d := &fakeDriver{}
 	_, err := execute(t, context.Background(), testApp(d), "--config", cfg, "run")
@@ -270,7 +271,7 @@ func TestCleanupCommand(t *testing.T) {
 func TestDoctorCommand(t *testing.T) {
 	f := newFakeForgejo(t)
 	cfg, data := writeConfig(t, f.URL)
-	storeToken(t, data, "good-token")
+	readyHost(t, data, "good-token")
 
 	a := testApp(&fakeDriver{})
 	a.powerShell = func(_ context.Context, script string) (string, error) {
@@ -301,5 +302,15 @@ func TestDoctorCommand(t *testing.T) {
 	}
 	if strings.Contains(out, "good-token") {
 		t.Error("doctor printed the token")
+	}
+}
+
+// readyHost stores a token and a one-tool manifest, the state after
+// `register` and `tools init`, so a run only has the tool cache left to fill.
+func readyHost(t *testing.T, dataDir, token string) {
+	t.Helper()
+	storeToken(t, dataDir, token)
+	if err := os.WriteFile(filepath.Join(dataDir, "tools.yml"), []byte(manifestFor("t", "1")), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

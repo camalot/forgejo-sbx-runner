@@ -68,7 +68,7 @@ workflow, so **the job step is not representative**.
 | Register runner, declare labels | about 0.5 s | Forgejo API calls from the host |
 | Boot sandbox | 3.5 to 3.7 s | `wsb start` until the sandbox is ready |
 | Guest starts bootstrap | about 5.5 s | from "sandbox ready" to the first guest log line |
-| Install tools | 28.3 to 28.4 s | forgejo-runner 0.1 s, **git 19.9 s**, node (zip) 6.5 s, yq and jq under 0.1 s |
+| Install tools | 28.3 to 28.4 s | forgejo-runner 0.1 s (curl and wget were added after this measurement), **git 19.9 s (Git installer; now PortableGit, not yet re-timed in the sandbox)**, node (zip) 6.5 s, yq and jq under 0.1 s |
 | Runner starts and declares | about 1 s | |
 | **Runner online, polling for a job** | **about 38 s** from registering | this is the startup cost of every ephemeral runner |
 | Job | varies | about 4 s for the sample workflow (fetched at 17:26:41, exited 17:26:46) |
@@ -85,7 +85,7 @@ gantt
     Boot sandbox                  :a2, after a1, 4s
     section Guest
     Guest starts bootstrap        :b1, after a2, 5s
-    Install git (exe)             :b2, after b1, 20s
+    Install git (PortableGit)             :b2, after b1, 20s
     Install node (zip)            :b3, after b2, 7s
     Install yq, jq, start runner  :b4, after b3, 2s
     Waiting for a job (varies)    :crit, b5, after b4, 30s
@@ -103,7 +103,7 @@ With a job already queued, a runner picks it up about 38 s after it registers.
   38 s), because nothing polls before then. Between jobs there is a gap of about
   40 s (2 s teardown plus the next startup) in which no runner is polling; a job
   queued in that gap waits for it.
-- Git's installer is now most of the startup (about 20 of 28 s). Node dropped from
+- Git is the largest part of the startup: 19.9 s with the Git installer (measured above). Git is now PortableGit, which took 19.5 s to extract on the dev host (not yet timed in a sandbox), so expect about the same. Node dropped from
   about 135 s to 6.5 s when it moved from the MSI to a pinned zip.
 - Your numbers will differ with the tool list, disk and antivirus. Run
   `sbx-runner run` and read the `bootstrap finished in ...` line.

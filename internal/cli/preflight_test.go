@@ -45,7 +45,7 @@ func TestRunTellsYouToRegisterWithoutAToken(t *testing.T) {
 func TestRunTellsYouToRegisterWhenForgejoRejectsTheToken(t *testing.T) {
 	f := newFakeForgejo(t)
 	cfg, data := writeConfig(t, f.URL)
-	storeToken(t, data, "revoked-token")
+	readyHost(t, data, "revoked-token")
 	d := &fakeDriver{}
 	_, err := execute(t, context.Background(), testApp(d), "--config", cfg, "run")
 	if err == nil || !strings.Contains(err.Error(), "rejected") || !strings.Contains(err.Error(), appName+" register") {
@@ -60,15 +60,16 @@ func TestRunWritesDefaultToolsManifestWhenMissing(t *testing.T) {
 	f := newFakeForgejo(t)
 	cfg, data := writeConfig(t, f.URL)
 	storeToken(t, data, "good-token")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	out, err := execute(t, ctx, testApp(&fakeDriver{onExec: cancel}), "--config", cfg, "run")
-	if err != nil {
-		t.Fatalf("run: %v\n%s", err, out)
+	// The pinned defaults cannot be faked, so the fetch fails; the manifest must still have been written.
+	a := testApp(&fakeDriver{})
+	a.newSource = func() provision.Updater { return fakeSource{} }
+	out, err := execute(t, context.Background(), a, "--config", cfg, "run")
+	if err == nil || !strings.Contains(err.Error(), appName+" tools sync") {
+		t.Fatalf("err = %v, want a tool cache failure that names tools sync", err)
 	}
-	got, err := os.ReadFile(filepath.Join(data, "tools.yml"))
-	if err != nil {
-		t.Fatalf("tools.yml was not created: %v", err)
+	got, rerr := os.ReadFile(filepath.Join(data, "tools.yml"))
+	if rerr != nil {
+		t.Fatalf("tools.yml was not created: %v", rerr)
 	}
 	if string(got) != string(provision.DefaultManifest()) {
 		t.Error("tools.yml is not the embedded default")
@@ -81,12 +82,13 @@ func TestRunWritesDefaultToolsManifestWhenMissing(t *testing.T) {
 func TestRunKeepsAnExistingToolsManifest(t *testing.T) {
 	f := newFakeForgejo(t)
 	cfg, data := writeConfig(t, f.URL)
-	storeToken(t, data, "good-token")
+	readyHost(t, data, "good-token")
 	if err := os.MkdirAll(data, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	mine := filepath.Join(data, "tools.yml")
-	if err := os.WriteFile(mine, []byte("tools: []\n"), 0o600); err != nil {
+	manifest := manifestFor("t", "1") + "# mine\n"
+	if err := os.WriteFile(mine, []byte(manifest), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -94,7 +96,7 @@ func TestRunKeepsAnExistingToolsManifest(t *testing.T) {
 	if out, err := execute(t, ctx, testApp(&fakeDriver{onExec: cancel}), "--config", cfg, "run"); err != nil {
 		t.Fatalf("run: %v\n%s", err, out)
 	}
-	if got, _ := os.ReadFile(mine); string(got) != "tools: []\n" {
+	if got, _ := os.ReadFile(mine); string(got) != manifest {
 		t.Errorf("the operator's manifest was overwritten: %q", got)
 	}
 }
@@ -112,3 +114,62 @@ func TestEnsureToolsManifestFailsForAnExplicitMissingPath(t *testing.T) {
 }
 
 func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+// countingSource counts Fetch calls, serving "a" for every tool.
+type countingSource struct {
+	fakeSource
+	fetched *[]string
+}
+
+func (c countingSource) Fetch(ctx context.Context, t provision.Tool, dst io.Writer) error {
+	*c.fetched = append(*c.fetched, t.Name)
+	return c.fakeSource.Fetch(ctx, t, dst)
+}
+
+func TestRunDownloadsMissingToolsThenReusesTheCache(t *testing.T) {
+	f := newFakeForgejo(t)
+	cfg, data := writeConfig(t, f.URL)
+	readyHost(t, data, "good-token")
+	var fetched []string
+	a := testApp(&fakeDriver{})
+	a.newSource = func() provision.Updater {
+		return countingSource{fakeSource{content: map[string]string{"t": "a"}}, &fetched}
+	}
+
+	for i, wantFetched := range []int{1, 0} {
+		fetched = nil
+		ctx, cancel := context.WithCancel(context.Background())
+		a.newDriver = func(config.Config) sandboxDriver { return &fakeDriver{onExec: cancel} }
+		out, err := execute(t, ctx, a, "--config", cfg, "run")
+		cancel()
+		if err != nil {
+			t.Fatalf("run %d: %v\n%s", i+1, err, out)
+		}
+		if len(fetched) != wantFetched {
+			t.Errorf("run %d fetched %v, want %d download(s)", i+1, fetched, wantFetched)
+		}
+		if !strings.Contains(out, "tool cache ready") {
+			t.Errorf("run %d did not report the cache:\n%s", i+1, out)
+		}
+		if wantFetched > 0 && !strings.Contains(out, "downloading tool") {
+			t.Errorf("run %d did not say it was downloading:\n%s", i+1, out)
+		}
+	}
+}
+
+func TestRunStopsWhenAToolCannotBeFetched(t *testing.T) {
+	f := newFakeForgejo(t)
+	cfg, data := writeConfig(t, f.URL)
+	readyHost(t, data, "good-token")
+	a := testApp(&fakeDriver{})
+	a.newSource = func() provision.Updater { return fakeSource{} } // every fetch 404s
+	d := &fakeDriver{}
+	a.newDriver = func(config.Config) sandboxDriver { return d }
+	_, err := execute(t, context.Background(), a, "--config", cfg, "run")
+	if err == nil || !strings.Contains(err.Error(), "tools sync") {
+		t.Fatalf("err = %v", err)
+	}
+	if d.has("start") {
+		t.Error("no sandbox may boot without its tools")
+	}
+}

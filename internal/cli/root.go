@@ -168,12 +168,13 @@ Setup, in order:
        if the runners are not instance-wide.
   3. Get-Content token.txt | ` + appName + ` register --token-stdin
        Verify a Forgejo API token that can manage runners, and store it.
-  4. ` + appName + ` tools sync
-       Download the tools every sandbox gets. ` + appName + ` tools edit changes the list.
-  5. ` + appName + ` run
+  4. ` + appName + ` run
        Run jobs until stopped (Ctrl+C).
 
-` + appName + ` run checks the config, the API token and the tools manifest first. It says which
-command to run when the config is missing or the token is missing or rejected, and writes
-the default tools.yml when there is none. It does not download tools: run step 4.
-` + appName + ` doctor --smoke boots a test sandbox.`
+` + appName + ` run prepares the rest itself: it writes the default tools.yml when there is none and
+downloads any tool missing from the cache. It stops with the command to run when the config is
+missing or the API token is missing or rejected.
+
+Optional: ` + appName + ` tools edit changes the tool list, ` + appName + ` tools update moves it to newer
+versions, ` + appName + ` tools sync downloads the tools ahead of time, and ` + appName + ` doctor --smoke boots
+a test sandbox.`

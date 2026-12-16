@@ -19,14 +19,18 @@ tools:
     file: forgejo-runner.exe
     path_add: ["."]
 
+  # PortableGit (a 7-Zip self-extracting archive) rather than the Git installer or
+  # MinGit: it includes bash, which `shell: bash` steps need. It extracts into
+  # C:\tools\git (the tool directory) in about 20 s. `tools update` does not manage
+  # this entry (plain source URL); to bump it, change the version in the URL, and
+  # take the sha256 from the release page on github.com/git-for-windows/git.
   - name: git
     version: 2.56.1.2
-    winget: Git.Git
-    sha256: 4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f
+    source: https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/PortableGit-2.56.1.2-64-bit.7z.exe
+    sha256: 61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391
     kind: exe
-    file: git-installer.exe
-    install: /VERYSILENT /NORESTART /NOCANCEL /SP- /SUPPRESSMSGBOXES /DIR="C:\tools\git"
-    path_add: [cmd]
+    install: -y -o"C:\tools\git"
+    path_add: [cmd, bin]
 
   # Node comes from the nodejs.org zip, not winget's MSI: extracting a zip takes
   # seconds, the MSI took ~135 s in the sandbox. `tools update` does not manage
@@ -38,6 +42,48 @@ tools:
     sha256: b3efd5c70cba3308ed46e7e699a9b8aac075bbc6b027fcb39c84c31acc25e2b4
     kind: zip
     path_add: [node-v26.12.1-win-x64]
+
+  # curl and wget: plain zips with pinned hashes (not managed by `tools update`).
+  # To bump curl, change the version in the URL and path_add, and the sha256 (curl.se
+  # does not publish one for the Windows zips: compute it, then compare).
+  - name: curl
+    version: 8.24.0_1
+    source: https://curl.se/windows/dl-8.24.0_1/curl-8.24.0_1-win64-mingw.zip
+    sha256: 12ebcfb9d525207a0857bebbaa06e7d5864cce0c862ea8b26aaa58ee70698d4a
+    kind: zip
+    path_add: [curl-8.24.0_1-win64-mingw\bin]
+
+  - name: wget
+    version: 1.25.0
+    source: https://eternallybored.org/misc/wget/releases/wget-1.25.0-win64.zip
+    sha256: 7567cbc08a1616931162b1c05f1731316853c32c79a21af1e850ccb673d1620c
+    kind: zip
+    path_add: ["."]
+
+  # unzip and zip for `shell: bash` steps. These are MSYS2 packages (.pkg.tar.zst),
+  # built against the same MSYS runtime that PortableGit ships, so they are unpacked
+  # into the git tool directory, where Git bash finds them in /usr/bin. This needs the
+  # git tool above and Windows' built-in tar.exe (bsdtar, which reads zstd). They are
+  # not on PATH for pwsh or cmd steps. Plain URLs with pinned hashes; `tools update`
+  # does not manage them. Bump: take newer file names from
+  # https://repo.msys2.org/msys/x86_64/ and recompute the sha256.
+  - name: unzip
+    version: 6.0-7
+    source: https://repo.msys2.org/msys/x86_64/unzip-6.0-7-x86_64.pkg.tar.zst
+    sha256: 24b1db2c9511a002f500666b8077262e9c0f3f7fccc2bf5ccefa02095ece16fd
+    kind: script
+    install: |
+      & "$env:SystemRoot\System32\tar.exe" -xf $ToolFile -C C:\tools\git --exclude=.BUILDINFO --exclude=.MTREE --exclude=.PKGINFO
+      if ($LASTEXITCODE) { throw "tar exited with code $LASTEXITCODE" }
+
+  - name: zip
+    version: 3.0-5
+    source: https://repo.msys2.org/msys/x86_64/zip-3.0-5-x86_64.pkg.tar.zst
+    sha256: 874e20bf625fbe577949444faf30ab9a725dbd4886ec9bff26459152da7f831c
+    kind: script
+    install: |
+      & "$env:SystemRoot\System32\tar.exe" -xf $ToolFile -C C:\tools\git --exclude=.BUILDINFO --exclude=.MTREE --exclude=.PKGINFO
+      if ($LASTEXITCODE) { throw "tar exited with code $LASTEXITCODE" }
 
   - name: yq
     version: 4.55.1
