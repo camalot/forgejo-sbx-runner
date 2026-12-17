@@ -70,6 +70,25 @@ func (c Config) Render() []byte {
 		fmt.Fprintf(&b, "    - %s\n", yamlString(p))
 	}
 
+	b.WriteString("\nlog:\n")
+	b.WriteString("  # Also write the log to this file, rotated. `schedule register` and `service register`\n")
+	b.WriteString("  # pass --log-file <data_dir>\\logs\\sbx-runner.log, because a task or service has no console.\n")
+	if c.Log.File == "" {
+		b.WriteString("  # file: C:\\ProgramData\\sbx-runner\\logs\\sbx-runner.log\n")
+	} else {
+		fmt.Fprintf(&b, "  file: %s\n", yamlString(c.Log.File))
+	}
+	fmt.Fprintf(&b, "  max_size_mb: %d\n", c.Log.MaxSizeMB)
+	fmt.Fprintf(&b, "  max_files: %d\n", c.Log.MaxFiles)
+
+	b.WriteString("\nhealth:\n")
+	b.WriteString("  # Serve GET /healthz on a loopback address while `run` is active. Off when omitted.\n")
+	if c.Health.Listen == "" {
+		b.WriteString("  # listen: 127.0.0.1:8099\n")
+	} else {
+		fmt.Fprintf(&b, "  listen: %s\n", yamlString(c.Health.Listen))
+	}
+
 	return []byte(b.String())
 }
 

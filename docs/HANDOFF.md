@@ -6,7 +6,7 @@ building and why, and this file says where we are. **Update it at the end of
 every working session and whenever a decision, a blocker or the next step
 changes.** Keep it short; delete what is no longer true instead of appending.
 
-Last updated: 2026-12-15 (unzip and zip as MSYS2 packages; GnuWin32 tools removed)
+Last updated: 2026-12-16 (`schedule`, `service` and `health` built; unit-tested, not yet run on a real host)
 
 ## Where we are
 
@@ -24,8 +24,9 @@ Forgejo job inside a real sandbox yet.
 | Live progress (stage logs, guest bootstrap/runner output, 30 s heartbeat) | Done, unit-tested. Not yet seen on a real run. |
 | Runner labels (`Declare`) | Done, unit-tested; verified live that a runner created this way shows its labels and `idle`. |
 | `run` preflight (config, token, tools manifest, token accepted by Forgejo) | Done, tested with fakes (DESIGN.md §15.1). `sbx-runner help` lists the setup steps. |
-| CLI: `schedule`, `service`, `status` | Not built. `schedule`/`service` are planned in DESIGN.md §15; account, triggers and single-instance behaviour are decided, logging and spike 1 are open. |
-| `health` (health file, Event Log, `/healthz`) | Empty package (`doc.go` only). |
+| CLI: `schedule`, `service` (`register`, `unregister`, `start`, `stop`, `status`) | Built and tested with fake launchers (`internal/launcher`, `internal/cli/launch.go`; DESIGN.md §15). Read-only paths were run for real (`schedule status`, `service status`, the PowerShell objects the task is built from). **Registering, starting and stopping were never run for real**, nor under the dedicated account. |
+| `health` (health file, `health` command, `/healthz`) | Built and tested: supervisor `Observer` hook, `<data_dir>\health.json`, `sbx-runner health`, loopback `/healthz` (`health.listen`). The **Windows Event Log is not built** (not chosen). |
+| Log file, single instance, graceful stop | `run --log-file` / `log.*` (rotating file), the `Global\sbx-runner-run` lock (second `run` exits 0), and the `Global\sbx-runner-stop` event that `schedule stop` uses. Tested in-process; **not tested across two accounts**. |
 | `restricted` network policy | Not built; `sandbox.network: restricted` is refused at startup. |
 | Hyper-V driver, cache share, metrics | Not started (Phase 3). |
 
@@ -41,14 +42,18 @@ Forgejo job inside a real sandbox yet.
    first-run setup), the `file:///C:/sbx/in/token` URL form, boot-to-ready time,
    and whether the `single task poller successfully fetched one task` log line
    still matches the pinned runner.
-2. `schedule` (then `service`): review the plan in DESIGN.md §15, answer its open points (log destination first), then build. Scheduled Task per §14 F3; needs a
-   password prompt and `schtasks`/`Register-ScheduledTask`; build it behind an
-   interface so tests do not touch the real scheduler.
-3. `health`: health file written by the supervisor, `status` command reading it,
-   Event Log entries, optional `/healthz`. The supervisor will need a small
-   observer hook (it only logs today).
+2. **Try `schedule` and `service` for real** (this is spike 1 for the launchers). From an elevated prompt, with the
+   `sbx-runner` account already set up (setup.md steps 4-9 as that account): `schedule register --user .\sbx-runner`,
+   `schedule start`, `health`, `schedule status`, push a job, then `schedule stop` and check that no sandbox or Forgejo
+   runner is left. Then the same for `service`. Things that may need fixing: whether `wsb` works with no one logged on and
+   which rights it needs (the batch or service logon right; not `--highest-privileges`, see the gotcha on elevation); whether the lock and the stop event
+   are reachable between the administrator and the `sbx-runner` account; whether `Register-ScheduledTask` accepts the account
+   and password as built. Record results in [wsb-findings.md](wsb-findings.md) and DESIGN.md §15.8.
+3. Decide on the gaps `register` leaves (DESIGN.md §15.3, §15.8): a check for the logon right, and checking the token and tool
+   cache for the account when `register` is run from an administrator shell (today those checks run only as the account).
 4. `restricted` network policy in `bootstrap.ps1` (DESIGN.md §7, F7).
-5. Update `.reference/install.ps1`, `config.yml` and `firewall-rules.ps1` for
+5. Windows Event Log entries, if wanted (the log file and `health` cover the need so far).
+6. Update `.reference/install.ps1`, `config.yml` and `firewall-rules.ps1` for
    `sbx-runner` (DESIGN.md §11, Phase 2).
 
 ## Decisions made since DESIGN.md v0.3
@@ -79,7 +84,25 @@ Forgejo job inside a real sandbox yet.
   is set. Verified live with xget absent from `PATH`.
 - `provision-tools` remains as a hidden alias of `tools sync`.
 
+- `schedule`/`service` decisions (from the owner, 2026-12-16): logging is a rotating file only; `health` is the health file,
+  the `health` command and a loopback `/healthz`; the launchers are built before spike 1 and marked unverified; each has a
+  `status` verb. Applied without being asked, easy to change: `register` refuses while the other launcher is registered;
+  `unregister` stops but does not run `cleanup`; `--user` has no default.
+- A Scheduled Task is stopped through a named event, not by ending the task, because ending it terminates `run` before it
+  can tear down the sandbox and delete the Forgejo runner (DESIGN.md §15.5).
+
 ## Known gaps and gotchas
+
+- **`wsb` fails from an elevated prompt** (2026-12-16: `wsb list` returned `Cancelled`; fine non-elevated; see
+  [wsb-findings.md](wsb-findings.md)). `schedule register`/`start` need elevation, so their gate checks only that
+  `wsb.exe` is installed. `--highest-privileges` probably breaks the task; the default (Limited) is the one to try first.
+  Confirm the elevation behaviour before relying on it.
+- The readiness gate in `register`/`start` cannot read the token or tool cache from an administrator shell: they are
+  ACL'd to the account that wrote them. It runs those checks only when the command is run as the target account, and says
+  so otherwise. The logon-right ("batch job" / "service") is not checked at all.
+- `health` cannot see a supervisor that is stuck inside a call: the file refresh runs on its own goroutine. Every call has
+  a timeout, so this should end by itself, but it is untested on a real host.
+- After three failed restarts the task or service stays failed (the restart settings are 3 times, as decided).
 
 - **Second real `run` (2026-12-15, 13:10):** live progress works. The sandbox
   booted in 3.7 s; bootstrap took 156 s (git 20 s, **node MSI 134 s**, the same
@@ -112,9 +135,6 @@ Forgejo job inside a real sandbox yet.
 - `tools update` downloads each new tool once to hash it and `tools sync`
   downloads it again.
 
-- Nothing stops two `sbx-runner run` processes. The second one's startup cleanup
-  would kill the first one's sandbox. The Scheduled Task setting "Do not start a
-  new instance" is the only guard; consider a lock file.
 - If the supervisor dies between creating a Forgejo runner and deleting it, that
   runner stays in Forgejo. `cleanup` does not remove it (there is no way to tell
   which runners are ours except by name); ephemeral runners that never run a job

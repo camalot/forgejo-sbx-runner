@@ -461,3 +461,77 @@ func TestBackoff(t *testing.T) {
 		t.Fatalf("after reset = %v, want 5s", d)
 	}
 }
+
+// recorder is an Observer that keeps what it was told.
+type recorder struct {
+	mu      sync.Mutex
+	states  []State
+	results []CycleResult
+}
+
+func (r *recorder) StateChanged(s State) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.states = append(r.states, s)
+}
+
+func (r *recorder) CycleFinished(res CycleResult) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.results = append(r.results, res)
+}
+
+func TestObserverSeesEachStageOfAJobCycle(t *testing.T) {
+	rec := &recorder{}
+	// The job is picked up while Exec is still running, then hits its deadline.
+	f := &fakes{exec: blockUntilDone}
+	newTestSupervisor(f, func(o *Options) {
+		o.Observer = rec
+		o.Timeouts.Job = 20 * time.Millisecond
+	}).Cycle(context.Background())
+
+	want := []State{StateRegistering, StateBooting, StateWaiting, StateRunningJob, StateTearingDown}
+	if !reflect.DeepEqual(rec.states, want) {
+		t.Errorf("states = %v, want %v", rec.states, want)
+	}
+	if len(rec.results) != 1 || rec.results[0].Outcome != OutcomeJobTimeout {
+		t.Errorf("results = %+v", rec.results)
+	}
+}
+
+func TestObserverSeesARegisterFailureAsAFinishedCycle(t *testing.T) {
+	rec := &recorder{}
+	f := &fakes{register: func() (forgejo.Runner, error) { return forgejo.Runner{}, errors.New("down") }}
+	newTestSupervisor(f, func(o *Options) { o.Observer = rec }).Cycle(context.Background())
+
+	if len(rec.results) != 1 || rec.results[0].Outcome != OutcomeFailed || rec.results[0].Err == nil {
+		t.Fatalf("results = %+v, want one failed cycle", rec.results)
+	}
+}
+
+func TestObserverSeesBackoffAndStop(t *testing.T) {
+	rec := &recorder{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := &fakes{register: func() (forgejo.Runner, error) { return forgejo.Runner{}, errors.New("down") }}
+	s := newTestSupervisor(f, func(o *Options) {
+		o.Observer = rec
+		o.Sleep = func(context.Context, time.Duration) error { cancel(); return context.Canceled }
+	})
+	if err := s.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := []State{StateRegistering, StateBackingOff, StateStopped}
+	if !reflect.DeepEqual(rec.states, want) {
+		t.Errorf("states = %v, want %v", rec.states, want)
+	}
+}
+
+func TestObserverSeesStoppedAfterAPreflightFailure(t *testing.T) {
+	rec := &recorder{}
+	f := &fakes{preflight: func() error { return errors.New("no virtualization") }}
+	_ = newTestSupervisor(f, func(o *Options) { o.Observer = rec }).Run(context.Background())
+	if !reflect.DeepEqual(rec.states, []State{StateStopped}) {
+		t.Errorf("states = %v", rec.states)
+	}
+}

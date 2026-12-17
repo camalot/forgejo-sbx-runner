@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -161,6 +162,36 @@ func TestValidateRejectsInvalidSettings(t *testing.T) {
 			want: "sandbox.network",
 		},
 		{
+			name:   "log size must be positive",
+			change: func(c *Config) { c.Log.MaxSizeMB = 0 },
+			want:   "log.max_size_mb",
+		},
+		{
+			name:   "log files must be positive",
+			change: func(c *Config) { c.Log.MaxFiles = 0 },
+			want:   "log.max_files",
+		},
+		{
+			name:   "health listen needs a port",
+			change: func(c *Config) { c.Health.Listen = "127.0.0.1" },
+			want:   "health.listen",
+		},
+		{
+			name:   "health listen port out of range",
+			change: func(c *Config) { c.Health.Listen = "127.0.0.1:70000" },
+			want:   "health.listen",
+		},
+		{
+			name:   "health listen refuses a public address",
+			change: func(c *Config) { c.Health.Listen = "0.0.0.0:8099" },
+			want:   "loopback",
+		},
+		{
+			name:   "health listen refuses a host name",
+			change: func(c *Config) { c.Health.Listen = "example.com:8099" },
+			want:   "loopback",
+		},
+		{
 			name: "non-positive boot timeout",
 			change: func(c *Config) {
 				c.Timeouts.Boot = 0
@@ -217,5 +248,26 @@ func TestDerivedPaths(t *testing.T) {
 	cfg.Tools.Manifest = `E:\x\tools.yml`
 	if cfg.ToolsManifestPath() != `E:\x\tools.yml` {
 		t.Errorf("manifest override ignored: %q", cfg.ToolsManifestPath())
+	}
+}
+
+func TestValidateAcceptsLoopbackHealthListen(t *testing.T) {
+	for _, addr := range []string{"", "127.0.0.1:8099", "localhost:8099", "[::1]:8099"} {
+		cfg := Defaults()
+		cfg.Health.Listen = addr
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("health.listen %q: %v", addr, err)
+		}
+	}
+}
+
+func TestLogAndHealthPaths(t *testing.T) {
+	cfg := Defaults()
+	cfg.DataDir = filepath.Join("D:", "data")
+	if got, want := cfg.DefaultLogFile(), filepath.Join(cfg.DataDir, "logs", "sbx-runner.log"); got != want {
+		t.Errorf("DefaultLogFile = %q, want %q", got, want)
+	}
+	if got, want := cfg.HealthFile(), filepath.Join(cfg.DataDir, "health.json"); got != want {
+		t.Errorf("HealthFile = %q, want %q", got, want)
 	}
 }

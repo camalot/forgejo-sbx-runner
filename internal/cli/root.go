@@ -6,11 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/camalot/forgejo-sbx-runner/internal/config"
+	"github.com/camalot/forgejo-sbx-runner/internal/instance"
+	"github.com/camalot/forgejo-sbx-runner/internal/launcher"
 	"github.com/camalot/forgejo-sbx-runner/internal/provision"
 	"github.com/camalot/forgejo-sbx-runner/internal/sandbox"
 	"github.com/spf13/cobra"
@@ -54,6 +57,67 @@ type app struct {
 	newSource func() provision.Updater
 	// editor opens a file for `tools edit`; nil starts the user's editor.
 	editor func(ctx context.Context, path string) error
+
+	// lockRun takes the host-wide "one run" lock; nil uses the real kernel object.
+	lockRun func() (release func(), acquired bool, err error)
+	// watchStop returns a context that also ends when `schedule stop` signals;
+	// nil uses the real stop event.
+	watchStop func(ctx context.Context) (context.Context, context.CancelFunc, error)
+	// inService reports whether this process was started by the Service Control
+	// Manager, and runService runs `run` under it; nil use the real ones.
+	inService  func() bool
+	runService func(name string, run func(ctx context.Context) error) error
+
+	// launchers returns the Scheduled Task and the service; nil uses the real ones.
+	launchers func() (task, service launcher.Launcher)
+	// isElevated reports whether this is an elevated prompt; nil checks the token.
+	isElevated func() bool
+	// promptPassword reads a password without echo; nil prompts on the console.
+	promptPassword func(out io.Writer, prompt string) (string, error)
+	// accountSID resolves an account name, and currentSID is the running account's SID.
+	accountSID func(account string) (string, error)
+	currentSID func() (string, error)
+	// executable is the path of this program; nil uses os.Executable.
+	executable func() (string, error)
+	// lookPath finds programs for doctor; nil searches PATH.
+	lookPath func(name string) (string, error)
+	// describeACL prints a path's ACL for the readiness checks; nil uses icacls.
+	describeACL func(path string) (string, error)
+}
+
+func (a *app) acquireRunLock() (func(), bool, error) {
+	if a.lockRun != nil {
+		return a.lockRun()
+	}
+	return instance.Acquire(instance.RunLockName)
+}
+
+func (a *app) watchStopSignal(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	if a.watchStop != nil {
+		return a.watchStop(ctx)
+	}
+	return instance.WatchStop(ctx, instance.StopEventName)
+}
+
+func (a *app) underServiceManager() bool {
+	if a.inService != nil {
+		return a.inService()
+	}
+	return launcher.IsService()
+}
+
+func (a *app) serviceRunner() func(string, func(context.Context) error) error {
+	if a.runService != nil {
+		return a.runService
+	}
+	return launcher.RunService
+}
+
+func (a *app) taskAndService() (launcher.Launcher, launcher.Launcher) {
+	if a.launchers != nil {
+		return a.launchers()
+	}
+	return launcher.NewTask(launcher.ServiceName), launcher.NewService(launcher.ServiceName)
 }
 
 // source returns the tool source, which is the real one unless a test replaced it.
@@ -122,6 +186,9 @@ func newRootCommandFor(a *app) *cobra.Command {
 	cmd.AddCommand(newRunCommand(a))
 	cmd.AddCommand(newCleanupCommand(a))
 	cmd.AddCommand(newDoctorCommand(a))
+	cmd.AddCommand(newHealthCommand(a))
+	cmd.AddCommand(newScheduleCommand(a))
+	cmd.AddCommand(newServiceCommand(a))
 	cmd.AddCommand(newToolsCommand(a))
 	cmd.AddCommand(newProvisionToolsCommand(a))
 	cmd.AddCommand(newVersionCommand())
@@ -170,6 +237,9 @@ Setup, in order:
        Verify a Forgejo API token that can manage runners, and store it.
   4. ` + appName + ` run
        Run jobs until stopped (Ctrl+C).
+  5. ` + appName + ` schedule register --user .\sbx-runner   (or: service register)
+       Run it unattended, as a Scheduled Task (or a Windows service), from an elevated prompt.
+       ` + appName + ` health shows whether it is running well.
 
 ` + appName + ` run prepares the rest itself: it writes the default tools.yml when there is none and
 downloads any tool missing from the cache. It stops with the command to run when the config is

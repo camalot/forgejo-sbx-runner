@@ -43,6 +43,8 @@ func TestRenderRoundTripsCustomValues(t *testing.T) {
 		},
 		Sandbox: SandboxConfig{MemoryInMB: 8192, Network: "restricted"},
 		Tools:   ToolsConfig{Manifest: `D:\tools\tools.yml`, Profiles: []string{"base", "dotnet"}},
+		Log:     LogConfig{File: `D:\Run Data\logs\sbx.log`, MaxSizeMB: 25, MaxFiles: 3},
+		Health:  HealthConfig{Listen: "127.0.0.1:8099"},
 		Timeouts: TimeoutConfig{
 			Boot:    90 * time.Second,
 			MaxIdle: 15 * time.Minute,
@@ -56,7 +58,7 @@ func TestRenderRoundTripsCustomValues(t *testing.T) {
 
 func TestRenderOmitsUnsetOptionalValues(t *testing.T) {
 	out := string(Defaults().Render())
-	for _, want := range []string{"# instance: https://forgejo.example/", "  scope: instance\n", "# memory_in_mb: 8192", "- base", "boot: 2m\n", "max_idle: 30m\n", "job: 3h\n"} {
+	for _, want := range []string{"# instance: https://forgejo.example/", "  scope: instance\n", "# memory_in_mb: 8192", "- base", "boot: 2m\n", "max_idle: 30m\n", "job: 3h\n", "# file: C:", "max_size_mb: 10\n", "max_files: 5\n", "# listen: 127.0.0.1:8099"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("rendered config missing %q:\n%s", want, out)
 		}

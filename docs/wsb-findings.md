@@ -54,6 +54,21 @@ spike 1), SYSTEM ACLs on mapped folders (spike 9), and `one-job --wait`
 - `wsb list --raw` prints `{"WindowsSandboxEnvironments": [{"Id": "<guid>"}]}`,
   with an empty array when nothing is running.
 
+## Elevation (observed 2026-12-16, one host)
+
+`wsb list --raw` works from a normal (non-elevated) prompt. From an **elevated** prompt (Run as administrator) as the
+same administrator account it failed:
+
+```
+wsb list failed (exit 2148734208): Status(StatusCode="Cancelled", Detail="", DebugException="System.OperationCanceledException: The operation was canceled.")
+```
+
+Cause not established: the working theory is that the Windows Sandbox service is per-token and an elevated client cannot
+use it, but only the two outcomes above were seen. Consequences, all unverified beyond them: `wsb` should be run from a
+non-elevated prompt, `schedule register --highest-privileges` (run level Highest) probably makes the task fail the same
+way, and `register`/`start`, which need elevation, cannot check `wsb` themselves. To confirm, run `wsb list --raw` from
+both kinds of prompt, then register a task without `--highest-privileges` and see whether it can start a sandbox.
+
 ## Mapped folders
 
 Checked with `<MappedFolders>` in the `wsb start --config` XML, from an

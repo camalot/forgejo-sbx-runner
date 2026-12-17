@@ -3,9 +3,11 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +22,8 @@ type Config struct {
 	Sandbox  SandboxConfig `mapstructure:"sandbox"`
 	Timeouts TimeoutConfig `mapstructure:"timeouts"`
 	Tools    ToolsConfig   `mapstructure:"tools"`
+	Log      LogConfig     `mapstructure:"log"`
+	Health   HealthConfig  `mapstructure:"health"`
 }
 
 // Runner scopes: where on the Forgejo instance ephemeral runners are created.
@@ -47,6 +51,24 @@ type ToolsConfig struct {
 	Manifest string `mapstructure:"manifest"`
 	// Profiles are the manifest profiles installed into every sandbox.
 	Profiles []string `mapstructure:"profiles"`
+}
+
+// LogConfig says where `run` writes its log besides standard error. A Scheduled
+// Task or service has no console, so it always sets File.
+type LogConfig struct {
+	// File is the log file. Empty means standard error only.
+	File string `mapstructure:"file"`
+	// MaxSizeMB is the size at which the file is rotated.
+	MaxSizeMB int `mapstructure:"max_size_mb"`
+	// MaxFiles is how many rotated files are kept besides the current one.
+	MaxFiles int `mapstructure:"max_files"`
+}
+
+// HealthConfig controls the optional health endpoint. The health file is always
+// written while `run` is active.
+type HealthConfig struct {
+	// Listen is a loopback host:port that serves GET /healthz. Empty disables it.
+	Listen string `mapstructure:"listen"`
 }
 
 // SandboxConfig controls the Windows Sandbox environment.
@@ -78,6 +100,7 @@ func Defaults() Config {
 		},
 		Sandbox: SandboxConfig{Network: "nat"},
 		Tools:   ToolsConfig{Profiles: []string{"base"}},
+		Log:     LogConfig{MaxSizeMB: 10, MaxFiles: 5},
 		Timeouts: TimeoutConfig{
 			Boot:    120 * time.Second,
 			MaxIdle: 30 * time.Minute,
@@ -100,6 +123,10 @@ func Decode(v *viper.Viper) (Config, error) {
 	v.SetDefault("tools.profiles", defaults.Tools.Profiles)
 	v.SetDefault("sandbox.memory_in_mb", defaults.Sandbox.MemoryInMB)
 	v.SetDefault("sandbox.network", defaults.Sandbox.Network)
+	v.SetDefault("log.file", defaults.Log.File)
+	v.SetDefault("log.max_size_mb", defaults.Log.MaxSizeMB)
+	v.SetDefault("log.max_files", defaults.Log.MaxFiles)
+	v.SetDefault("health.listen", defaults.Health.Listen)
 	v.SetDefault("timeouts.boot", defaults.Timeouts.Boot)
 	v.SetDefault("timeouts.max_idle", defaults.Timeouts.MaxIdle)
 	v.SetDefault("timeouts.job", defaults.Timeouts.Job)
@@ -153,6 +180,15 @@ func (c Config) Validate() error {
 	if c.Sandbox.Network != "nat" && c.Sandbox.Network != "restricted" {
 		return fmt.Errorf("sandbox.network must be nat or restricted")
 	}
+	if c.Log.MaxSizeMB <= 0 {
+		return fmt.Errorf("log.max_size_mb must be positive")
+	}
+	if c.Log.MaxFiles <= 0 {
+		return fmt.Errorf("log.max_files must be positive")
+	}
+	if err := validateListen(c.Health.Listen); err != nil {
+		return err
+	}
 	if c.Timeouts.Boot <= 0 {
 		return fmt.Errorf("timeouts.boot must be positive")
 	}
@@ -161,6 +197,28 @@ func (c Config) Validate() error {
 	}
 	if c.Timeouts.Job <= 0 {
 		return fmt.Errorf("timeouts.job must be positive")
+	}
+	return nil
+}
+
+// validateListen checks health.listen. The endpoint has no authentication, so
+// it is only allowed on a loopback address.
+func validateListen(addr string) error {
+	if addr == "" {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("health.listen must be host:port, for example 127.0.0.1:8099: %w", err)
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("health.listen port %q must be a number from 1 to 65535", port)
+	}
+	if host == "localhost" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("health.listen host %q must be localhost or a loopback address: the endpoint has no authentication", host)
 	}
 	return nil
 }
@@ -207,6 +265,17 @@ func (c Config) ToolCacheDir() string { return filepath.Join(c.DataDir, "toolcac
 
 // CredentialDir holds DPAPI-protected secrets.
 func (c Config) CredentialDir() string { return filepath.Join(c.DataDir, "credentials") }
+
+// LogsDir is the default home of the log file written for unattended runs.
+func (c Config) LogsDir() string { return filepath.Join(c.DataDir, "logs") }
+
+// DefaultLogFile is the log file `schedule` and `service` configure.
+func (c Config) DefaultLogFile() string { return filepath.Join(c.LogsDir(), appLogName) }
+
+// HealthFile is where `run` records its state for `health`.
+func (c Config) HealthFile() string { return filepath.Join(c.DataDir, "health.json") }
+
+const appLogName = "sbx-runner.log"
 
 // ToolsManifestPath returns the tools.yml location.
 func (c Config) ToolsManifestPath() string {

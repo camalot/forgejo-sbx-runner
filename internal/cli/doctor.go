@@ -9,6 +9,23 @@ import (
 	"github.com/camalot/forgejo-sbx-runner/internal/doctor"
 )
 
+// doctorEnv builds the environment the doctor checks run against.
+func (a *app) doctorEnv(drv sandboxDriver) doctor.Env {
+	cfg := a.cfg
+	return doctor.Env{
+		Config:     cfg,
+		PowerShell: a.powerShell,
+		LookPath:   a.lookPath,
+		Sandbox:    drv,
+		XGet:       a.xget(),
+		Token: func() (string, error) {
+			b, err := credential.NewStore(cfg.CredentialDir()).Load(credential.ForgejoToken)
+			return string(b), err
+		},
+		Forgejo: func(token string) (doctor.ForgejoChecker, error) { return newForgejoClient(cfg, token) },
+	}
+}
+
 func newDoctorCommand(a *app) *cobra.Command {
 	var smoke bool
 
@@ -26,17 +43,7 @@ func newDoctorCommand(a *app) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := a.cfg
 			drv := a.newDriver(cfg)
-			env := doctor.Env{
-				Config:     cfg,
-				PowerShell: a.powerShell,
-				Sandbox:    drv,
-				XGet:       a.xget(),
-				Token: func() (string, error) {
-					b, err := credential.NewStore(cfg.CredentialDir()).Load(credential.ForgejoToken)
-					return string(b), err
-				},
-				Forgejo: func(token string) (doctor.ForgejoChecker, error) { return newForgejoClient(cfg, token) },
-			}
+			env := a.doctorEnv(drv)
 			checks := doctor.Checks(env)
 			if smoke {
 				checks = append(checks, doctor.Smoke(drv, cfg.Timeouts.Boot))

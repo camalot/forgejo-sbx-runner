@@ -227,7 +227,12 @@ func (e *Env) checkWSB(ctx context.Context) (Status, string) {
 	}
 	running, err := e.Sandbox.List(ctx)
 	if err != nil {
-		return Fail, fmt.Sprintf("%s did not run: %v", path, err)
+		detail := fmt.Sprintf("%s did not run: %v", path, err)
+		if strings.Contains(err.Error(), "Cancelled") {
+			// Seen 2026-12-16: `wsb list` returned Cancelled from an elevated prompt and worked from a normal one.
+			detail += ". If this prompt is elevated (Run as administrator), try again from a normal prompt: wsb appears not to work elevated"
+		}
+		return Fail, detail
 	}
 	if len(running) > 0 {
 		ids := make([]string, len(running))

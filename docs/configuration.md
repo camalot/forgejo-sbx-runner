@@ -33,6 +33,10 @@ written as hyphens:
 | `--tools.profiles` (comma-separated or repeated) | `tools.profiles` |
 | `--sandbox.memory-in-mb` | `sandbox.memory_in_mb` |
 | `--sandbox.network` | `sandbox.network` |
+| `--log.file` | `log.file` |
+| `--log.max-size-mb` | `log.max_size_mb` |
+| `--log.max-files` | `log.max_files` |
+| `--health.listen` | `health.listen` |
 | `--timeouts.boot` | `timeouts.boot` |
 | `--timeouts.max-idle` | `timeouts.max_idle` |
 | `--timeouts.job` | `timeouts.job` |
@@ -76,6 +80,18 @@ timeouts:
   boot: 120s
   max_idle: 30m
   job: 3h
+
+log:
+  # Also write the log to this file, rotated. `schedule register` and `service register`
+  # pass --log-file <data_dir>\logs\sbx-runner.log (or this path) because a task or service
+  # has no console.
+  # file: C:\ProgramData\sbx-runner\logs\sbx-runner.log
+  max_size_mb: 10
+  max_files: 5
+
+health:
+  # Serve GET /healthz on a loopback address while `run` is active. Off when omitted.
+  # listen: 127.0.0.1:8099
 ```
 
 Defaults use `%ProgramData%\sbx-runner` for host data, `windows-sbx` for the
@@ -123,6 +139,20 @@ stored, encrypted with DPAPI at machine scope, under
 `register` and SYSTEM. The token is read from a file or standard input and is
 deliberately not accepted as a flag, so it does not appear in process listings
 or shell history. Run `register` as the same account that runs the supervisor.
+
+## Logging and health
+
+`run` always logs to standard error. `run --log-file <path>` (or `log.file`) also writes the log to a file that is
+rotated when it reaches `log.max_size_mb` megabytes: the old file becomes `<file>.1`, `.1` becomes `.2`, and so on,
+and `log.max_files` rotated files are kept (default 10 MB and 5 files). A Scheduled Task or service has no console, so
+`schedule register` and `service register` pass `--log-file` (`log.file` if set, otherwise
+`<data_dir>\logs\sbx-runner.log`); under the Service Control Manager the log goes to the file only. The log
+contains no tokens, but it does contain the guest's output.
+
+While `run` is active it keeps `<data_dir>\health.json` current, and `sbx-runner health` reads it and exits non-zero
+unless the runner is healthy. `health.listen` additionally serves `GET /healthz` from the running process: 200 when
+healthy, 503 otherwise, with the report as JSON. The address must be a loopback address (`127.0.0.1`, `[::1]` or
+`localhost`) because the endpoint has no authentication, and a port that is already taken stops `run` at startup.
 
 ## Tools
 

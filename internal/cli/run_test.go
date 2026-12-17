@@ -19,10 +19,12 @@ import (
 
 // fakeDriver is a sandbox backend that records calls. onExec runs in Exec.
 type fakeDriver struct {
-	mu      sync.Mutex
-	running []sandbox.Handle // sandboxes List reports
-	calls   []string
-	onExec  func()
+	mu       sync.Mutex
+	running  []sandbox.Handle // sandboxes List reports
+	calls    []string
+	onExec   func()
+	startErr error // Start fails with this when set
+	listErr  error // List fails with this when set
 }
 
 func (d *fakeDriver) record(s string) {
@@ -43,6 +45,9 @@ func (d *fakeDriver) Preflight(context.Context) error {
 
 func (d *fakeDriver) Start(context.Context, sandbox.Spec) (sandbox.Handle, error) {
 	d.record("start")
+	if d.startErr != nil {
+		return sandbox.Handle{}, d.startErr
+	}
 	return sandbox.Handle{ID: "new"}, nil
 }
 
@@ -71,6 +76,9 @@ func (d *fakeDriver) Stop(_ context.Context, h sandbox.Handle) error {
 func (d *fakeDriver) List(context.Context) ([]sandbox.Handle, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.listErr != nil {
+		return nil, d.listErr
+	}
 	return append([]sandbox.Handle(nil), d.running...), nil
 }
 
@@ -101,6 +109,14 @@ func testApp(d *fakeDriver) *app {
 		newSource:      func() provision.Updater { return fakeSource{content: map[string]string{"t": "a"}} },
 		newDriver:      func(config.Config) sandboxDriver { return d },
 		newProvisioner: func(config.Config) (provision.Provisioner, error) { return fakeProvisioner{}, nil },
+		// Real named kernel objects would make the tests depend on whether a real
+		// runner is active on the machine running them.
+		lockRun: func() (func(), bool, error) { return func() {}, true, nil },
+		watchStop: func(ctx context.Context) (context.Context, context.CancelFunc, error) {
+			c, cancel := context.WithCancel(ctx)
+			return c, cancel, nil
+		},
+		inService: func() bool { return false },
 	}
 }
 

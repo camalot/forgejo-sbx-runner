@@ -180,7 +180,7 @@ Operator experience:
 ```
 sbx-runner register --instance https://git.bit13.com --token <reg-token> \
                     --labels windows-latest,gpu --name <host>-sbx
-sbx-runner install-task --user .\\sbx-runner   # Scheduled Task, §14 checklist (prompts for password)
+sbx-runner schedule register --user .\\sbx-runner   # Scheduled Task, §14 checklist (prompts for password)
 sbx-runner run                  # or let the task start it
 ```
 
@@ -223,9 +223,12 @@ Single module, `cmd/sbx-runner`, internal packages:
 | `internal/sandbox` | `SandboxDriver` interface + `wsb` implementation. |
 | `internal/supervisor` | State machine in §4.1, timeouts, backoff, signals. |
 | `internal/provision` | Build run dir, render guest `config.yml`, `bootstrap.ps1`, toolchain share layout, `tools.yml` manifest download + SHA-256 verify (§8.1). |
-| `internal/doctor` | Host readiness checks behind `sbx-runner doctor`, plus the opt-in `--smoke` sandbox boot. |
-| `internal/health` | Health file, Windows Event Log, optional local HTTP `/healthz`. |
-| `cmd/sbx-runner` | CLI: `register`, `tools` (`init`, `edit`, `path`, `list`, `sync`, `update`, `diff`), `run`, `cleanup`, `doctor` (built); `schedule` and `service` (planned, §15), `status` (not built). |
+| `internal/doctor` | Host readiness checks behind `sbx-runner doctor`, plus the opt-in `--smoke` sandbox boot, and the account checks used by `schedule`/`service` (§15.3). |
+| `internal/health` | The health file `run` keeps current, the verdict on it (`ok`, `failing`, `stale`, `stopped`), and the optional loopback `/healthz` endpoint (§15.7). The Windows Event Log is **not built**. |
+| `internal/logfile` | Size-rotated log file for unattended runs (§15.6). |
+| `internal/instance` | The host-wide "one `run`" lock and the stop event, as named kernel objects (§15.5). |
+| `internal/launcher` | Scheduled Task and Windows service backends behind one interface, and the service handler (§15). |
+| `cmd/sbx-runner` | CLI: `register`, `tools` (`init`, `edit`, `path`, `list`, `sync`, `update`, `diff`), `run`, `cleanup`, `doctor`, `health`, `schedule` and `service` (`register`, `unregister`, `start`, `stop`, `status`) (built; the launchers are **not yet tested on a real host**, §15). |
 
 ```go
 type SandboxDriver interface {
@@ -642,11 +645,14 @@ the upstream runner source on `code.forgejo.org/forgejo/runner` (main).
   tools and started `one-job`. With the default tools that was about 160 s, of
   which Node's MSI took 135 s; Node is now a zip (6.5 s) and a runner polls about 38 s after registering, inside the §8.1 60 s budget (docs/runner-flow.md). A job queued meanwhile waits.
 
-## 15. Running unattended: `run` preflight, `schedule`, `service` (plan, not built)
+## 15. Running unattended: `run` preflight, `schedule`, `service`, `health`
 
-Status: the `run` preflight (15.1) is built. 15.2 to 15.6 are a **plan for review**; nothing in them is
-implemented, and 15.6 lists the decisions still open. They replace the `install-task` / `install-service`
-commands named in §5, §11 and D6 (same behaviour, new names, one verb set for both launchers).
+Status: built and unit-tested with fakes. **Not yet run against a real Task Scheduler or Service Control Manager with
+the dedicated account**, and spike 1 (does `wsb` work headless from either) is still open. What was verified on the dev
+machine: the PowerShell the task is built from (the objects construct and the parameter set is valid), a password
+passed to `powershell.exe` on standard input, a read-only SCM query, `schedule status` and `service status` against
+the real hosts, and the named kernel objects within one process. What was **not**: registering, starting or stopping
+anything for real, and the lock and stop event between two different accounts.
 
 ### 15.1 `run` preflight (built)
 
@@ -666,50 +672,115 @@ After the Forgejo checks, `run` fills the tool cache itself: it downloads every 
 ### 15.2 Commands
 
 ```
-sbx-runner schedule register|unregister|start|stop    # Scheduled Task (the default launcher, D6)
-sbx-runner service  register|unregister|start|stop    # Windows service (later, same verbs)
+sbx-runner schedule register|unregister|start|stop|status    # Scheduled Task (the default launcher, D6)
+sbx-runner service  register|unregister|start|stop|status    # Windows service (same verbs)
+sbx-runner health [--json] [--stale-after 2m]                # reads <data_dir>\health.json
 ```
 
-Both run `sbx-runner run --config <absolute path>` as a dedicated local user (decided: password prompted).
-Both need an elevated shell. A `status` verb for each is proposed (registered? running? last result), not yet agreed.
+Both launchers run `sbx-runner --config <absolute path> run --log-file <path>` as a dedicated local user (`--user`,
+required, no default; the password is prompted). Every verb except `status` needs an elevated shell. `status` only
+reads and needs none (the service is opened with query rights). A launcher that is not registered is reported by
+`status`, not an error. The task and the service share one command builder (`internal/cli/launch.go`). These replace
+the `install-task` / `install-service` names used in §5, §11 and D6.
 
 ### 15.3 Readiness gate
 
-`register` and `start` first run the same checks as `sbx-runner doctor` (without `--smoke`) plus the 15.1
-checks, and the tool cache check from `tools sync`. If any fails, nothing is registered or started and the
-output lists every failed check with the command that fixes it (one list, not one error at a time). The
-account is also checked: it exists, is not an administrator by accident of group membership we cannot
-justify, and can log on as a batch job (task) or as a service (service); the fix is printed when it cannot.
+`register` and `start` print one list of checks and, if any is a FAIL, register or start nothing; every failure is in
+that one list. The checks are the `doctor` checks plus three account checks:
+
+- `account`: the account exists and is a user (FAIL otherwise).
+- `account-rights`: WARN if it is a local administrator (D6 wants a standard user, but `wsb` may need more, spike 2).
+  Nested group membership is not checked.
+- `data-dir`: FAIL if `data_dir` does not exist, WARN if the account is not named in its ACL.
+
+**`wsb` is not run by the gate.** `register` and `start` need an elevated prompt, and on the dev host `wsb list` returned
+`Cancelled` from an elevated prompt while working from a normal one ([wsb-findings.md](wsb-findings.md), Elevation). The
+gate therefore only checks that `wsb.exe` is installed (`wsb-installed`) and tells the operator to run
+`sbx-runner doctor --smoke` from a normal prompt as the account. `doctor` itself adds a hint to the `wsb` failure when it
+sees `Cancelled`.
+
+**Deviation from the original plan.** The API token, the tool cache and the pinned xget belong to the account that
+wrote them (`credentials\` and `toolcache\` are ACL'd to it and SYSTEM), so an administrator running
+`schedule register` cannot read them. The gate therefore runs the full `doctor` set (token, Forgejo, tool cache, xget)
+**only when the command is run as the target account**. Otherwise it runs the account-independent host checks, prints
+that the rest were not checked, and says to run `sbx-runner doctor` as the account.
+
+Also **not checked**: whether the account holds the "Log on as a batch job" or "Log on as a service" right. Reading
+user rights needs the LSA API or `secedit`, and neither was built. A missing right shows up as a logon failure:
+`schedule status` decodes 0x8007052E and 0x80070569, `service start` names the missing right, and `service register`
+says so when it succeeds.
 
 ### 15.4 Account and password
 
-A dedicated local user (D2/D6, §13 item 4). The password is read from a no-echo prompt, or from standard
-input with `--password-stdin` for automation. It is handed to the Task Scheduler or the Service Control
-Manager and is **not** stored by sbx-runner, logged, or put on a command line. A `schedule`/`service` register
-therefore cannot be replayed from a file; changing the password means registering again.
+A dedicated local user (D2/D6, §13 item 4). The password is read from a no-echo console prompt, or from standard input
+with `--password-stdin` for automation. For the task it reaches `powershell.exe` on standard input, never on a command
+line or in the script text, and it is scrubbed from any error text. For the service it goes to the Service Control
+Manager in `CreateService`. sbx-runner does **not** store or log it, so a `register` cannot be replayed from a file;
+changing the password means unregistering and registering again.
 
 ### 15.5 Scheduled Task settings, and one instance only
 
-- Triggers: at system startup and at logon of the account (decided: both). Run whether the user is logged on or not.
-- Settings: no execution time limit; start when available; restart on failure (3 times, 1 minute apart);
-  multiple instances: do not start a new one.
-- **One `run` per host.** Windows Sandbox allows one instance, and both triggers can fire. `run` takes a
-  host-wide named mutex at startup; if it is already held it logs "already running" and exits 0 (decided:
-  the second start just exits). This also covers the task and the service both being registered. Exiting 0
-  matters: a non-zero exit would trigger the restart-on-failure setting. The mutex is taken before the
-  startup cleanup, which would otherwise kill the running instance's sandbox.
-- Stopping: `stop` signals `run`, which finishes the current teardown (Ctrl+C semantics), and waits for the
-  teardown deadline before forcing the task or service down.
+- Triggers: at system startup (delayed 30 s, F3) and at logon of the account. Run whether the user is logged on or not
+  (`-User` with `-Password`). `--highest-privileges` sets the run level to Highest; the default is Limited because
+  whether `wsb` needs more is unverified, and `wsb` appears not to work from an elevated prompt at all (15.3), so Highest
+  may break the task.
+- Settings: no execution time limit; start when available; restart on failure (3 times, 1 minute apart); multiple
+  instances: do not start a new one; runs on batteries.
+- Service: automatic (delayed start), logs on as the account, recovery action "restart after 1 minute" three times with a
+  1-day reset, and "also for non-crash failures" so a `run` that exits with an error is restarted.
+- **One `run` per host.** Windows Sandbox allows one instance. `run` takes the host-wide mutex
+  `Global\sbx-runner-run` before anything else, and in particular before the startup cleanup, which would kill the
+  running instance's sandbox. If it is held, `run` logs "already active" and **exits 0**, so the restart settings do
+  not fire. The mutex has a DACL for SYSTEM, Administrators and the creator, and `ACCESS_DENIED` when opening it is read
+  as "held". The second instance does not touch the first one's health file.
+- **Stopping.** A Scheduled Task's own "end" terminates the process, which would leave a sandbox and a Forgejo runner
+  behind. So `schedule stop` first sets the named event `Global\sbx-runner-stop`; `run` watches it and cancels its
+  context as Ctrl+C does, so the current cycle is torn down. It waits up to `--timeout` (default 4 minutes; the
+  supervisor's teardown bound is 2) and only then terminates the task, saying so. If the event does not exist, `run` has
+  not reached its stop watcher and has no sandbox, so the task is terminated at once. A service handles the Stop
+  control itself: it cancels the context and reports StopPending, with a rising checkpoint, until the teardown ends.
+- `unregister` stops as above, then deletes. It does **not** run `cleanup`: a sandbox belongs to the account that
+  started it, and `cleanup` run by the administrator may not see it.
+- `register` refuses while the **other** launcher is registered (the mutex is the backstop). This was proposed in the
+  plan and not discussed further; it is easy to relax.
 
-### 15.6 Open points before building
+### 15.6 Logging (decided: rotating file)
 
-1. **Logging.** A task or service has no console. `run` needs a log destination: a rotating file under
-   `<data_dir>\logs` (`--log-file`), the Windows Event Log, or both. Not decided.
-2. **Spike 1 first.** Whether `wsb` works from a task or service with no logged-on session is unverified (§10).
-   The register verbs should be built after a manual task proves it, and `doctor` should gain a check for it.
-3. **Service plumbing.** `golang.org/x/sys/windows/svc` (the service must report Running quickly, map Stop to
-   context cancel, and set a stop timeout longer than a teardown); recovery actions via SCM.
-4. **Both registered.** Proposed: `register` refuses when the other launcher is already registered; the mutex is
-   the backstop.
-5. **`unregister`** stops the task or service, waits for teardown, then runs `cleanup`.
-6. **Testability.** Put the scheduler and the SCM behind interfaces with fakes; tests must not touch the real ones.
+`run --log-file <path>` (or `log.file`) writes the log to a size-rotated file as well as standard error
+(`log.max_size_mb`, default 10; `log.max_files`, default 5 rotated files, named `x.log.1` to `x.log.5`).
+`schedule register` and `service register` always pass `--log-file`: `log.file` if set, otherwise
+`<data_dir>\logs\sbx-runner.log`. A service has no usable standard error, so under the Service Control Manager the log
+goes to the file only, and falls back to that default path. While a file is in use, the error that ends `run` is also
+written to it. A rotation that fails (another program has the file open) is skipped and logging continues.
+**The Windows Event Log was not chosen and is not built.**
+
+### 15.7 Health (decided: file, `health` command and `/healthz`)
+
+While `run` is active a recorder keeps `<data_dir>\health.json` current: the state (`registering`, `booting`,
+`waiting-for-job`, `running-job`, `tearing-down`, `backing-off`, `stopped`), pid and times, the cycle count, consecutive
+failures, the last cycle and the last success. The supervisor reports to it through an `Observer` hook. The file is
+rewritten atomically on every change and every 15 seconds, so a file that stops changing means the process is gone.
+
+`sbx-runner health` judges it:
+
+- `ok`;
+- `failing`: 3 or more cycles in a row that could not run a job, or whose teardown failed;
+- `stale`: not refreshed within `--stale-after` (default 2 minutes); this wins over everything else;
+- `stopped`.
+
+Only `ok` exits 0. A job whose guest exit code is non-zero is **not** a failure (the exit code is not the job's result,
+§14.2), and a cycle cancelled by a stop counts as neither. The refresh runs on its own goroutine, so a supervisor stuck
+in a call is not seen as stale; every call it makes is bounded by a timeout instead.
+
+`health.listen` (a loopback `host:port`; anything else is rejected, because the endpoint has no authentication) serves
+`GET /healthz`: 200 with the report as JSON when `ok`, 503 otherwise. It is bound before the first cycle, so a port that
+is taken stops `run` with an error instead of quietly running without it. It reads the live state, not the file.
+
+### 15.8 Still open
+
+1. **Spike 1:** whether `wsb` works headless from a task or service with the dedicated account, and whether the account
+   needs the batch/service logon right. `--highest-privileges` is probably harmful (`wsb` failed when elevated). `doctor` has no check for it.
+2. The logon-right check (15.3), and checking the token and tool cache for the account from an administrator shell.
+3. The lock and the stop event across two different accounts (the DACL is written to allow it; not tested).
+4. Windows Event Log entries.
+5. If Forgejo is down for longer than the three restarts cover, the task or service stays failed until started again.

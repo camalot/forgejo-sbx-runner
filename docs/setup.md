@@ -16,10 +16,14 @@ Not every step in this guide is available yet. The status of each command:
 | `sbx-runner run` | available, **not yet tested on a real host** | step 10 |
 | `sbx-runner cleanup` | available | step 10 |
 | `sbx-runner doctor` | available | step 11 |
-| `sbx-runner schedule`, `service` | **not built yet** (planned: DESIGN.md §15) | step 10 |
+| `sbx-runner schedule register`, `unregister`, `start`, `stop`, `status` | available, **not yet tested on a real host** | step 10 |
+| `sbx-runner service register`, `unregister`, `start`, `stop`, `status` | available, **not yet tested on a real host** | step 10 |
+| `sbx-runner health` | available | step 12 |
 
-Steps 1–9 and 11 can be completed and verified now. In step 10 you can start the
-runner by hand with `run`; installing it as a Scheduled Task is still manual.
+Steps 1–9, 11 and 12 can be completed and verified now. Step 10 registers the runner
+to start unattended; that has been tested only with fakes, and whether `wsb` works
+from a Scheduled Task or service with no one logged on is not yet verified (the
+design's spike 1).
 
 ## Before you start
 
@@ -350,17 +354,57 @@ sandbox someone started by hand. Pass `--no-cleanup` to make `run` refuse
 instead. Run `sbx-runner cleanup` (add `--dry-run` to preview) to do the same
 without starting the loop; do not run it while `run` is active.
 
-`sbx-runner schedule` and `sbx-runner service` are planned (DESIGN.md §15) but not built. Until then, create the Scheduled
-Task yourself, with the settings from the design (DESIGN.md §14, F3):
+Only one `run` is allowed per host. A second one logs that another is already active and
+exits with code 0, so it never kills the first one's sandbox.
 
-- Run as `sbx-runner`, whether or not the user is logged on, with the stored
-  password (do not choose "Do not store password").
-- Trigger: at startup, delayed by 30 seconds.
-- Action: `sbx-runner.exe run`.
-- Untick "Stop the task if it runs longer than 3 days", and set "If the task is
-  already running" to "Do not start a new instance".
+To run it unattended, register it as a Scheduled Task (the default) or a Windows
+service, from an **elevated** prompt, once the manual run works. Use one or the
+other; each refuses while the other is registered:
 
-Running unattended as a task has **not been verified** (the design's spike 1).
+```powershell
+sbx-runner --config C:\ProgramData\sbx-runner\sbx-runner.yml schedule register --user .\sbx-runner
+sbx-runner --config C:\ProgramData\sbx-runner\sbx-runner.yml schedule start
+```
+
+(`service register` and `service start` do the same with a Windows service.) `register`
+first prints a list of checks (the host, the `sbx-runner` account, the data directory)
+and registers nothing if one fails. It then asks for the account's password without
+echo; pass `--password-stdin` to read it from standard input. The password goes to
+Windows, which stores it. sbx-runner does not keep it. The task:
+
+- runs `sbx-runner --config <this file> run --log-file <data_dir>\logs\sbx-runner.log` as the account,
+  whether or not it is logged on;
+- starts at system startup (after 30 seconds) and at that account's logon, has no time limit,
+  restarts 3 times a minute apart if it fails, and never starts a second instance.
+
+The service starts automatically (delayed), is restarted the same way, and needs the
+account to hold the "Log on as a service" right (`secpol.msc`, Local Policies, User Rights
+Assignment). sbx-runner does not grant or check that right. `--highest-privileges`
+(task only) runs the task elevated; leave it off, because `wsb` has been seen to fail when elevated.
+
+`register` and `start` need an elevated prompt, and `wsb` has been seen to fail from one (`wsb list` returned
+`Cancelled`; it worked from a normal prompt), so they do not run it. They check only that `wsb.exe` is installed.
+Check `wsb` itself with `sbx-runner doctor --smoke` from a normal prompt, as `sbx-runner`.
+
+The checks that read the API token, the tool cache and the pinned xget run only when you
+register as the account itself, because those belong to it and an administrator cannot read
+them. Otherwise `register` says they were not checked: run `sbx-runner doctor` as `sbx-runner`.
+
+Control it with the same verbs for both (`schedule` or `service`):
+
+```powershell
+sbx-runner schedule status        # registered? running? how the last run ended (no elevation needed)
+sbx-runner schedule stop          # finish the current teardown, then stop (waits up to 4 minutes)
+sbx-runner schedule unregister    # stop, then remove
+```
+
+`stop` asks `run` to stop the way Ctrl+C does, so the sandbox and the Forgejo runner are
+cleaned up. Only if that takes longer than `--timeout` is a task terminated (a service is
+reported as still stopping); then run `sbx-runner cleanup` as the `sbx-runner` account if a
+sandbox is left. The log is `<data_dir>\logs\sbx-runner.log`, rotated at 10 MB.
+
+Not verified: whether `wsb` works from a task or service with no one logged on, and what rights it
+needs there (DESIGN.md §14 F1, F2 and §15.8).
 
 ### 11. Check the host
 
@@ -379,6 +423,27 @@ about it, and the exit code is non-zero if anything fails. Notes:
 - `sbx-runner doctor --smoke` also boots a real sandbox, runs a command in it as
   SYSTEM and stops it. Use it as `sbx-runner`, with no other sandbox running; it
   is the way to find first-run setup problems (DESIGN.md §14, F2).
+
+### 12. Check that it is running well
+
+```powershell
+sbx-runner health
+```
+
+`run` keeps `<data_dir>\health.json` current. `health` reads it and prints the status, the
+current state, the cycle counts and the last cycle, and exits non-zero unless the status is `ok`:
+
+| Status | Meaning | What to do |
+| --- | --- | --- |
+| `ok` | running; recent cycles did not fail | nothing |
+| `failing` | 3 or more cycles in a row could not run a job | read the log; the last error is shown (Forgejo down, sandbox did not boot, tools) |
+| `stale` | the file was not updated for 2 minutes (`--stale-after`) | the process has died or is hung: `schedule status`, then the log |
+| `stopped` | `run` stopped cleanly | `schedule start`, if that is not what you wanted |
+
+A job that fails in Forgejo is not a failing runner; the exit code `health` shows is the sandbox's, not
+the job's result. Add `--json` for a machine-readable report. To let a monitor poll the running process
+instead, set `health.listen: 127.0.0.1:8099` in the config file: `GET /healthz` then answers 200 when
+healthy and 503 otherwise.
 
 ## Permissions to check
 
@@ -420,6 +485,10 @@ administrator in the guest.
 | `sha256 mismatch` | the file differs from the hash in `tools.yml` | re-download from the publisher, check the checksum, and correct the hash |
 | `0x80070002` when starting the sandbox | a mapped folder does not exist | create the folder, or remove the mapping |
 | `CO_E_APPSINGLEUSE` (exit 246) | another sandbox is running | run `sbx-runner cleanup` (or `wsb list --raw` and `wsb stop --id <id>`) |
+| `this needs an elevated prompt` | `schedule` or `service` was run without elevation | start the terminal with "Run as administrator" |
+| `0x8007052E` or `0x80070569` in `schedule status`, or `service start` fails with a logon error | wrong password, or the account lacks the "Log on as a batch job" / "Log on as a service" right | grant the right in `secpol.msc`, or unregister and register again with the right password |
+| `another sbx-runner run is already active` | a second `run` was started while one is running | expected; `health` and `schedule status` show the first one |
+| `listen for health checks on ...` | `health.listen` is already in use | choose another port |
 | `restricted is not implemented` | `sandbox.network: restricted` is set | set `sandbox.network: nat` |
 
 ## Checklist
@@ -434,5 +503,6 @@ administrator in the guest.
 - [ ] `tools init` run, `tools.yml` reviewed, and `tools sync` succeeds (step 8)
 - [ ] `register` prints `Verified` and `Stored`, and the plain-text token file is deleted (step 9)
 - [ ] `C:\ProgramData\sbx-runner` restricted (permissions section)
-- [ ] `run` picks up a test job, and the Scheduled Task is installed (step 10)
+- [ ] `run` picks up a test job, and the Scheduled Task or service is registered and started (step 10)
 - [ ] `doctor` passes (step 11)
+- [ ] `health` says `ok` once the runner has been up for a few minutes (step 12)

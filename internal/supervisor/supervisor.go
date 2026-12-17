@@ -52,6 +52,29 @@ func (o Outcome) String() string {
 	}
 }
 
+// State is what the supervisor is doing right now. It is reported to an Observer
+// so the health file can say, for example, that a sandbox is waiting for a job.
+type State string
+
+// The states, in the order a cycle visits them.
+const (
+	StateRegistering State = "registering"     // creating the ephemeral runner in Forgejo
+	StateBooting     State = "booting"         // preparing the run directory and starting the sandbox
+	StateWaiting     State = "waiting-for-job" // sandbox is up; tools are installing, then the runner polls
+	StateRunningJob  State = "running-job"     // a job was picked up
+	StateTearingDown State = "tearing-down"    // stopping the sandbox and deleting the runner
+	StateBackingOff  State = "backing-off"     // waiting after a failed cycle
+	StateStopped     State = "stopped"         // Run has returned
+)
+
+// Observer is told about the supervisor's progress. Calls come from the
+// goroutine running the cycle and must not block for long.
+type Observer interface {
+	StateChanged(State)
+	// CycleFinished is called after teardown, once per cycle.
+	CycleFinished(CycleResult)
+}
+
 // CycleResult is the result of one REGISTER -> BOOT -> RUN -> TEARDOWN cycle.
 type CycleResult struct {
 	Outcome     Outcome
@@ -78,6 +101,7 @@ type Options struct {
 	TeardownTimeout time.Duration // bound on cleanup after a cycle; default 2m
 	Heartbeat       time.Duration // how often to say it is still waiting; default 30s
 	Logger          *slog.Logger  // default: discard
+	Observer        Observer      // default: none
 	// Sleep waits for d or until ctx ends, returning ctx's error in that case.
 	// Tests replace it; the default uses a real timer.
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -134,6 +158,7 @@ func sleep(ctx context.Context, d time.Duration) error {
 // error only if the preflight check fails; cancelling ctx is a clean stop and
 // returns nil after the current cycle has been torn down.
 func (s *Supervisor) Run(ctx context.Context) error {
+	defer s.state(StateStopped)
 	if err := s.drv.Preflight(ctx); err != nil {
 		return fmt.Errorf("preflight: %w", err)
 	}
@@ -149,6 +174,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			continue
 		}
 		d := b.next()
+		s.state(StateBackingOff)
 		s.log.Warn("cycle failed; backing off", "wait", d, "outcome", res.Outcome.String(), "error", errors.Join(res.Err, res.TeardownErr))
 		if err := s.opt.Sleep(ctx, d); err != nil {
 			return nil
@@ -167,15 +193,19 @@ type cycleState struct {
 // Cycle runs one full cycle. Teardown always runs, with a fresh context so it
 // still happens when ctx has been cancelled.
 func (s *Supervisor) Cycle(ctx context.Context) CycleResult {
+	s.state(StateRegistering)
 	runner, err := s.reg.Register(ctx)
 	if err != nil {
-		return s.fail(ctx, fmt.Errorf("register: %w", err))
+		res := s.fail(ctx, fmt.Errorf("register: %w", err))
+		s.finished(res)
+		return res
 	}
 	log := s.log.With("runner", runner.UUID)
 	log.Info("registered ephemeral runner", "id", runner.ID)
 
 	var st cycleState
 	res := s.execute(ctx, runner, &st)
+	s.state(StateTearingDown)
 	res.TeardownErr = s.teardown(ctx, runner, &st)
 
 	attrs := []any{"outcome", res.Outcome.String(), "job_picked_up", res.JobPickedUp, "exit_code", res.ExitCode}
@@ -186,7 +216,21 @@ func (s *Supervisor) Cycle(ctx context.Context) CycleResult {
 		attrs = append(attrs, "teardown_error", res.TeardownErr)
 	}
 	log.Info("cycle finished", attrs...)
+	s.finished(res)
 	return res
+}
+
+// state and finished tell the observer, if there is one.
+func (s *Supervisor) state(st State) {
+	if s.opt.Observer != nil {
+		s.opt.Observer.StateChanged(st)
+	}
+}
+
+func (s *Supervisor) finished(res CycleResult) {
+	if s.opt.Observer != nil {
+		s.opt.Observer.CycleFinished(res)
+	}
 }
 
 // fail builds a failed result, or a canceled one when ctx has ended.
@@ -199,6 +243,7 @@ func (s *Supervisor) fail(ctx context.Context, err error) CycleResult {
 
 // execute runs PREPARE, BOOT and RUN for an already-registered runner.
 func (s *Supervisor) execute(ctx context.Context, runner forgejo.Runner, st *cycleState) CycleResult {
+	s.state(StateBooting)
 	run, err := s.prov.Prepare(ctx, runner)
 	if err != nil {
 		return s.fail(ctx, fmt.Errorf("prepare: %w", err))
@@ -228,6 +273,7 @@ type execResult struct {
 // wait runs the guest command and enforces the two deadlines of §4.3:
 // max_idle until a job is picked up, then job once it is.
 func (s *Supervisor) wait(ctx context.Context, st *cycleState) CycleResult {
+	s.state(StateWaiting)
 	execCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -272,6 +318,7 @@ func (s *Supervisor) wait(ctx context.Context, st *cycleState) CycleResult {
 			}
 			if s.checkPickedUp(ctx, st.run) {
 				pickedUp = true
+				s.state(StateRunningJob)
 				idle.Stop()
 				jobDeadline = time.After(s.opt.Timeouts.Job)
 				s.log.Info("job picked up", "sandbox", st.handle.ID, "after", time.Since(began).Round(time.Second), "job_timeout", s.opt.Timeouts.Job)
