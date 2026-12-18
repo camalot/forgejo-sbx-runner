@@ -731,8 +731,9 @@ changing the password means unregistering and registering again.
 - **One `run` per host.** Windows Sandbox allows one instance. `run` takes the host-wide mutex
   `Global\sbx-runner-run` before anything else, and in particular before the startup cleanup, which would kill the
   running instance's sandbox. If it is held, `run` logs "already active" and **exits 0**, so the restart settings do
-  not fire. The mutex has a DACL for SYSTEM, Administrators and the creator, and `ACCESS_DENIED` when opening it is read
-  as "held". The second instance does not touch the first one's health file.
+  not fire. The mutex is held by keeping its handle open, rather than by thread ownership. It has a DACL for SYSTEM,
+  Administrators and the creator, and `ACCESS_DENIED` when opening it is read as "held". The second instance does not
+  touch the first one's health file.
 - **Stopping.** A Scheduled Task's own "end" terminates the process, which would leave a sandbox and a Forgejo runner
   behind. So `schedule stop` first sets the named event `Global\sbx-runner-stop`; `run` watches it and cancels its
   context as Ctrl+C does, so the current cycle is torn down. It waits up to `--timeout` (default 4 minutes; the

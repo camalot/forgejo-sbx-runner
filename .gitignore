@@ -1,3 +1,5 @@
+.codeql/
+
 # Created by https://www.toptal.com/developers/gitignore/api/windows,linux,macos,node,go,python
 # Edit at https://www.toptal.com/developers/gitignore?templates=windows,linux,macos,node,go,python
 
@@ -46,7 +48,8 @@ go.work
 .LSOverride
 
 # Icon must end with two \r
-Icon
+Icon
+
 
 # Thumbnails
 ._*
@@ -273,7 +276,8 @@ db.sqlite3
 db.sqlite3-journal
 
 # Flask stuff:
-instance/
+/instance/
+!/internal/instance/
 .webassets-cache
 
 # Scrapy stuff:

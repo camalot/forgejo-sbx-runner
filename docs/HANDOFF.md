@@ -6,7 +6,7 @@ building and why, and this file says where we are. **Update it at the end of
 every working session and whenever a decision, a blocker or the next step
 changes.** Keep it short; delete what is no longer true instead of appending.
 
-Last updated: 2026-12-16 (`schedule`, `service` and `health` built; unit-tested, not yet run on a real host)
+Last updated: 2026-12-18 (restored the missing `instance` package; cross-account behavior remains unverified)
 
 ## Where we are
 
@@ -26,7 +26,7 @@ Forgejo job inside a real sandbox yet.
 | `run` preflight (config, token, tools manifest, token accepted by Forgejo) | Done, tested with fakes (DESIGN.md §15.1). `sbx-runner help` lists the setup steps. |
 | CLI: `schedule`, `service` (`register`, `unregister`, `start`, `stop`, `status`) | Built and tested with fake launchers (`internal/launcher`, `internal/cli/launch.go`; DESIGN.md §15). Read-only paths were run for real (`schedule status`, `service status`, the PowerShell objects the task is built from). **Registering, starting and stopping were never run for real**, nor under the dedicated account. |
 | `health` (health file, `health` command, `/healthz`) | Built and tested: supervisor `Observer` hook, `<data_dir>\health.json`, `sbx-runner health`, loopback `/healthz` (`health.listen`). The **Windows Event Log is not built** (not chosen). |
-| Log file, single instance, graceful stop | `run --log-file` / `log.*` (rotating file), the `Global\sbx-runner-run` lock (second `run` exits 0), and the `Global\sbx-runner-stop` event that `schedule stop` uses. Tested in-process; **not tested across two accounts**. |
+| Log file, single instance, graceful stop | `run --log-file` / `log.*` (rotating file), the `Global\sbx-runner-run` lock (second `run` exits 0), and the `Global\sbx-runner-stop` event that `schedule stop` uses. Named-object coordination tested across processes in one account; **not tested across two accounts**. |
 | `restricted` network policy | Not built; `sandbox.network: restricted` is refused at startup. |
 | Hyper-V driver, cache share, metrics | Not started (Phase 3). |
 
@@ -143,6 +143,10 @@ Forgejo job inside a real sandbox yet.
 - The `sandbox-feature` doctor check needs elevation and otherwise warns.
 - Tests run on Windows only (DPAPI, `icacls`). Linux CI cross-compiles, lints and
   vets with `GOOS=windows`.
+- The `instance` package was missing from the repository because a generic Flask
+  `instance/` ignore rule matched `internal/instance`. The repository rule is now
+  root-anchored and an exception also overrides global ignore rules; the reconstructed
+  named-object implementation still needs a real cross-account test.
 - Files in this repo use LF. If you edit with a tool that writes CRLF (some
   Windows Python text-mode writes), `gofmt -l` will list the file.
 
