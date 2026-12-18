@@ -20,7 +20,9 @@ check-filename = true
 check-file = true
 unicode = true
 locale = "en"
-extend-ignore-re = []
+extend-ignore-re = [
+  ";BA\\)"
+]
 extend-ignore-identifiers-re = []
 extend-ignore-words-re = []
 
