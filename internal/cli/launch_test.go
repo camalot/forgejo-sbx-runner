@@ -75,6 +75,10 @@ type launchEnv struct {
 	cfg     string
 	data    string
 	forgejo *fakeForgejo
+	// rights is what the fake `secedit` exports; rightsErr makes it fail, as it
+	// does without elevation.
+	rights    string
+	rightsErr error
 }
 
 const (
@@ -91,7 +95,7 @@ func newLaunchEnv(t *testing.T) *launchEnv {
 	if err := mkdir(data); err != nil {
 		t.Fatal(err)
 	}
-	e := &launchEnv{task: &fakeLauncher{kind: "Scheduled Task"}, service: &fakeLauncher{kind: "Windows service"}, cfg: cfg, data: data, forgejo: f}
+	e := &launchEnv{rights: "SeBatchLogonRight = *S-1-5-32-544,*" + runnerSID + "\r\nSeServiceLogonRight = *" + runnerSID + "\r\n", task: &fakeLauncher{kind: "Scheduled Task"}, service: &fakeLauncher{kind: "Windows service"}, cfg: cfg, data: data, forgejo: f}
 	a := testApp(&fakeDriver{})
 	a.launchers = func() (launcher.Launcher, launcher.Launcher) { return e.task, e.service }
 	a.isElevated = func() bool { return true }
@@ -108,6 +112,8 @@ func newLaunchEnv(t *testing.T) *launchEnv {
 	a.promptPassword = func(io.Writer, string) (string, error) { return "prompted-pw", nil }
 	a.powerShell = func(_ context.Context, script string) (string, error) {
 		switch {
+		case strings.Contains(script, "secedit"):
+			return e.rights, e.rightsErr
 		case strings.Contains(script, "CurrentVersion"):
 			return `{"EditionID":"Professional","CurrentBuildNumber":"26100"}`, nil
 		case strings.Contains(script, "HypervisorPresent"):
@@ -295,8 +301,9 @@ func TestRegisterChecksTheTokenOnlyAsTheAccountThatOwnsIt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if strings.Contains(out, "api-token") || !strings.Contains(out, "Not checked from this account") || !strings.Contains(out, "doctor") {
-		t.Errorf("an administrator cannot read the account's token, so it must not be checked:\n%s", out)
+	if strings.Contains(out, "[FAIL]") || !strings.Contains(out, "[WARN] api-token-file") || !strings.Contains(out, "[WARN] tool-cache-files") ||
+		!strings.Contains(out, "Not checked from this account") || !strings.Contains(out, "doctor") {
+		t.Errorf("an administrator cannot read the account's token, so it is only looked at, with warnings and no failure:\n%s", out)
 	}
 
 	// As the account itself, the full doctor checks run. The host has no token stored, so they fail.
@@ -308,6 +315,52 @@ func TestRegisterChecksTheTokenOnlyAsTheAccountThatOwnsIt(t *testing.T) {
 	}
 	if e2.task.did("register") {
 		t.Error("registered although the token is missing")
+	}
+}
+
+func TestRegisterWarnsButProceedsWhenTheBatchRightIsNotFound(t *testing.T) {
+	e := newLaunchEnv(t)
+	e.rights = "SeBatchLogonRight = *S-1-5-32-544\r\n"
+	out, err := e.run(t, "pw\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin")
+	if err != nil || !e.task.did("register") {
+		t.Fatalf("register: %v\n%s", err, out)
+	}
+	for _, want := range []string{"[WARN] logon-right", `"Log on as a batch job"`, "secpol.msc", "0x8007052E"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestRegisterReportsTheBatchRightWhenItIsHeld(t *testing.T) {
+	e := newLaunchEnv(t)
+	out, err := e.run(t, "pw\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin")
+	if err != nil || !strings.Contains(out, "[OK  ] logon-right") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+func TestServiceRegisterChecksTheServiceRightNotTheBatchRight(t *testing.T) {
+	e := newLaunchEnv(t)
+	e.rights = "SeBatchLogonRight = *" + runnerSID + "\r\n" // batch only
+	out, err := e.run(t, "pw\n", "service", "register", "--user", `.\sbx-runner`, "--password-stdin")
+	if err != nil || !e.service.did("register") {
+		t.Fatalf("register: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "[WARN] logon-right") || !strings.Contains(out, `"Log on as a service"`) {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestRegisterWarnsButProceedsWhenTheRightsPolicyCannotBeRead(t *testing.T) {
+	e := newLaunchEnv(t)
+	e.rightsErr = errors.New("secedit /export failed (it needs an elevated prompt)")
+	out, err := e.run(t, "pw\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin")
+	if err != nil || !e.task.did("register") {
+		t.Fatalf("register: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "[WARN] logon-right") || !strings.Contains(out, "could not read the user rights policy") {
+		t.Errorf("output:\n%s", out)
 	}
 }
 

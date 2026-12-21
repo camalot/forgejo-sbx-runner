@@ -2,9 +2,14 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strings"
+
+	"github.com/camalot/forgejo-sbx-runner/internal/credential"
+	"github.com/camalot/forgejo-sbx-runner/internal/provision"
 )
 
 // HostChecks is the part of Checks that gives the same answer whichever account
@@ -90,6 +95,64 @@ func AccountChecks(e Env, user string, sid func(account string) (string, error),
 				return Warn, fmt.Sprintf("%s is not named in the ACL of %s; it needs Modify rights there to write runs, logs and the health file (`icacls %s /grant \"%s:(OI)(CI)M\"`)", user, dir, dir, user)
 			}
 			return OK, fmt.Sprintf("%s is named in the ACL of %s", user, dir)
+		}},
+	}
+}
+
+// OtherAccountChecks stand in for the api-token and tools checks when the
+// command runs as a different account (typically an administrator registering
+// a task for a service account). The token and the tool cache belong to that
+// account, so an administrator usually cannot read them. These look only at
+// file metadata, say what could not be seen, and never fail: a wrong FAIL would
+// block a setup that is fine. Run `doctor` as the account to check them for
+// real.
+func OtherAccountChecks(e Env, user string) []Check {
+	asAccount := fmt.Sprintf("Run `sbx-runner doctor` as %s to check it properly.", user)
+	return []Check{
+		{Name: "api-token-file", Run: func(context.Context) (Status, string) {
+			path, err := credential.NewStore(e.Config.CredentialDir()).Path(credential.ForgejoToken)
+			if err != nil {
+				return Warn, err.Error()
+			}
+			switch fi, err := e.stat(path); {
+			case err == nil:
+				return OK, fmt.Sprintf("a token file exists (%d bytes). It was not decrypted or tried against Forgejo from this account. %s", fi.Size(), asAccount)
+			case errors.Is(err, fs.ErrPermission):
+				return Warn, fmt.Sprintf("%s cannot be seen from this account: it belongs to the account that ran `sbx-runner register`, which should be %s. %s", path, user, asAccount)
+			case errors.Is(err, fs.ErrNotExist):
+				return Warn, fmt.Sprintf("no token file at %s (or it is hidden from this account). `run` cannot register runners without one: run `sbx-runner register` as %s. %s", path, user, asAccount)
+			default:
+				return Warn, fmt.Sprintf("could not look at %s: %v. %s", path, err, asAccount)
+			}
+		}},
+		{Name: "tool-cache-files", Run: func(context.Context) (Status, string) {
+			cfg := e.Config
+			manifest, err := provision.LoadManifest(cfg.ToolsManifestPath())
+			if err != nil {
+				return Warn, fmt.Sprintf("could not read the tools manifest: %v. %s", err, asAccount)
+			}
+			tools := manifest.Select(cfg.Tools.Profiles)
+			if len(tools) == 0 {
+				return Warn, fmt.Sprintf("no tools in profiles %v in %s", cfg.Tools.Profiles, cfg.ToolsManifestPath())
+			}
+			var missing, hidden []string
+			for _, t := range tools {
+				fi, err := e.stat(t.CachePath(cfg.ToolCacheDir()))
+				switch {
+				case err == nil && fi.Size() > 0:
+				case errors.Is(err, fs.ErrPermission):
+					hidden = append(hidden, t.Name+" "+t.Version)
+				default:
+					missing = append(missing, t.Name+" "+t.Version)
+				}
+			}
+			switch {
+			case len(hidden) > 0:
+				return Warn, fmt.Sprintf("the tool cache belongs to %s, so %d of %d tools cannot be seen from this account. %s", user, len(hidden)+len(missing), len(tools), asAccount)
+			case len(missing) > 0:
+				return Warn, fmt.Sprintf("not in the tool cache (or hidden from this account): %s. Run `sbx-runner tools sync` as %s. %s", strings.Join(missing, ", "), user, asAccount)
+			}
+			return OK, fmt.Sprintf("%d tools are cached for profiles %v (file sizes only; hashes were not re-checked)", len(tools), cfg.Tools.Profiles)
 		}},
 	}
 }

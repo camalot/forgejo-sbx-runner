@@ -41,7 +41,7 @@ func TestRenderRoundTripsCustomValues(t *testing.T) {
 			Owner:    "acme",
 			Repo:     "widgets",
 		},
-		Sandbox: SandboxConfig{MemoryInMB: 8192, Network: "restricted"},
+		Sandbox: SandboxConfig{MemoryInMB: 8192, Network: "restricted", AllowHosts: []string{"packages.internal.example", "10.20.0.0/24"}},
 		Tools:   ToolsConfig{Manifest: `D:\tools\tools.yml`, Profiles: []string{"base", "dotnet"}},
 		Log:     LogConfig{File: `D:\Run Data\logs\sbx.log`, MaxSizeMB: 25, MaxFiles: 3},
 		Health:  HealthConfig{Listen: "127.0.0.1:8099"},

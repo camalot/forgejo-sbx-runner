@@ -142,3 +142,18 @@ func TestEmptyPollsAreDebugNotInfo(t *testing.T) {
 		t.Errorf("at debug level every line must be shown:\n%s", debug)
 	}
 }
+
+type countingObserver struct{ states, cycles int }
+
+func (c *countingObserver) StateChanged(State)        { c.states++ }
+func (c *countingObserver) CycleFinished(CycleResult) { c.cycles++ }
+
+func TestObserversFanOut(t *testing.T) {
+	a, b := &countingObserver{}, &countingObserver{}
+	o := Observers{a, nil, b}
+	o.StateChanged(StateBooting)
+	o.CycleFinished(CycleResult{})
+	if a.states != 1 || b.states != 1 || a.cycles != 1 || b.cycles != 1 {
+		t.Errorf("a=%+v b=%+v", *a, *b)
+	}
+}

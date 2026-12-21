@@ -263,3 +263,63 @@ func TestRunUnderTheServiceManagerLogsToTheFileOnly(t *testing.T) {
 		t.Errorf("default service log file: %v\n%s", err, b)
 	}
 }
+
+func TestRunServesMetricsOverHTTP(t *testing.T) {
+	f := newFakeForgejo(t)
+	cfg, data := writeConfig(t, f.URL)
+	readyHost(t, data, "good-token")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	fh, err := os.OpenFile(cfg, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fmt.Fprintf(fh, "metrics:\n  listen: %s\n", addr)
+	_ = fh.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var status int
+	var body []byte
+	d := &fakeDriver{onExec: func() {
+		resp, err := http.Get("http://" + addr + "/metrics") //nolint:noctx // test against a local listener
+		if err == nil {
+			status = resp.StatusCode
+			body, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}
+		cancel()
+	}}
+	out, err := execute(t, ctx, testApp(d), "--config", cfg, "run")
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, out)
+	}
+	if status != http.StatusOK || !strings.Contains(string(body), `sbx_runner_state{runner="windows-sbx",runner_labels="windows-latest",state="waiting-for-job"} 1`) {
+		t.Errorf("/metrics while running = %d\n%s", status, body)
+	}
+}
+
+func TestRunFailsAtStartupWhenTheMetricsPortIsTaken(t *testing.T) {
+	f := newFakeForgejo(t)
+	cfg, data := writeConfig(t, f.URL)
+	readyHost(t, data, "good-token")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	fh, _ := os.OpenFile(cfg, os.O_APPEND|os.O_WRONLY, 0o600)
+	_, _ = fmt.Fprintf(fh, "metrics:\n  listen: %s\n", ln.Addr())
+	_ = fh.Close()
+
+	_, err = execute(t, context.Background(), testApp(&fakeDriver{}), "--config", cfg, "run")
+	if err == nil || !strings.Contains(err.Error(), "metrics") {
+		t.Fatalf("err = %v", err)
+	}
+}

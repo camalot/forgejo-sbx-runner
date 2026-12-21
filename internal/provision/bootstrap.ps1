@@ -104,6 +104,77 @@ function Install-Tool($Tool) {
     Write-Log ('installed {0} in {1:n1}s' -f $name, ($clock.Elapsed.TotalSeconds - $started))
 }
 
+# Network policy (sandbox.network: restricted). Windows Firewall evaluates the
+# profile default (block) when no allow rule matches, so the policy is: allow the
+# public internet, DNS to the guest's resolvers and the plan's allow list, and
+# let everything else, notably the private ranges and the NAT gateway (the
+# host), fall to the block default. A guest administrator can undo this, so it
+# is defence in depth, not a boundary (DESIGN section 7).
+function Resolve-AllowEntry([string]$Entry) {
+    # An IP address or CIDR range is used as is. A name is resolved now, while
+    # DNS still works, to the addresses it has at this moment.
+    if ($Entry -match '^[0-9a-fA-F:.]+(/\d{1,3})?$' -and ($Entry -split '/')[0] -as [System.Net.IPAddress]) { return @($Entry) }
+    try { $addrs = @([System.Net.Dns]::GetHostAddresses($Entry) | ForEach-Object { $_.IPAddressToString }) }
+    catch { throw "network policy: could not resolve '$Entry' ($($_.Exception.InnerException.Message))" }
+    if ($addrs.Count -eq 0) { throw "network policy: '$Entry' did not resolve" }
+    return $addrs
+}
+
+function Set-NetworkPolicy($Network) {
+    # Resolve first: a name that does not resolve fails the cycle before the
+    # firewall is touched, rather than leaving a half-applied policy.
+    $allow = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in @($Network.allow)) {
+        if (-not $entry) { continue }
+        foreach ($a in Resolve-AllowEntry $entry) { $allow.Add($a) }
+        Write-Log "network policy: allow $entry"
+    }
+    $dns = @(Get-DnsClientServerAddress | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ } | Select-Object -Unique)
+
+    Get-NetFirewallRule -Group 'sbx-network' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    $common = @{ Direction = 'Outbound'; Action = 'Allow'; Group = 'sbx-network'; Profile = 'Any' }
+    # Everything except 0/8, 10/8, 100.64/10 (CGNAT), 127/8, 169.254/16
+    # (link-local), 172.16/12, 192.168/16, multicast and reserved.
+    New-NetFirewallRule @common -DisplayName 'sbx public IPv4' -RemoteAddress @(
+        '1.0.0.0-9.255.255.255', '11.0.0.0-100.63.255.255', '100.128.0.0-126.255.255.255',
+        '128.0.0.0-169.253.255.255', '169.255.0.0-172.15.255.255', '172.32.0.0-192.167.255.255',
+        '192.169.0.0-223.255.255.255') | Out-Null
+    New-NetFirewallRule @common -DisplayName 'sbx public IPv6' -RemoteAddress '2000::/3' | Out-Null
+    if ($dns.Count -gt 0) {
+        # The resolver is usually the NAT gateway, which is a private address.
+        New-NetFirewallRule @common -DisplayName 'sbx dns udp' -Protocol UDP -RemotePort 53 -RemoteAddress $dns | Out-Null
+        New-NetFirewallRule @common -DisplayName 'sbx dns tcp' -Protocol TCP -RemotePort 53 -RemoteAddress $dns | Out-Null
+    }
+    if ($allow.Count -gt 0) {
+        New-NetFirewallRule @common -DisplayName 'sbx allowed hosts' -RemoteAddress $allow.ToArray() | Out-Null
+    }
+
+    # The sandbox image ships an interface-scoped "Container: allow outbound"
+    # rule that allows everything, which would make the block default moot.
+    Get-NetFirewallRule -Direction Outbound -Action Allow -Enabled True | Where-Object { $_.DisplayName -like 'Container:*' } | Disable-NetFirewallRule
+    Set-NetFirewallProfile -Profile Domain, Private, Public -Enabled True -DefaultOutboundAction Block
+
+    # Fail closed if any other rule still allows all outbound traffic. The
+    # filters are read in bulk (one query each) and joined on the rule name;
+    # asking per rule takes tens of seconds.
+    $addr = @{}; Get-NetFirewallAddressFilter -All | ForEach-Object { $addr[$_.InstanceID] = $_ }
+    $port = @{}; Get-NetFirewallPortFilter -All | ForEach-Object { $port[$_.InstanceID] = $_ }
+    $app = @{}; Get-NetFirewallApplicationFilter -All | ForEach-Object { $app[$_.InstanceID] = $_ }
+    $svc = @{}; Get-NetFirewallServiceFilter -All | ForEach-Object { $svc[$_.InstanceID] = $_ }
+    foreach ($r in Get-NetFirewallRule -Direction Outbound -Action Allow -Enabled True | Where-Object { $_.Group -ne 'sbx-network' -and -not $_.Owner }) {
+        $n = $r.Name
+        if (@($addr[$n].RemoteAddress) -contains 'Any' -and $port[$n].Protocol -eq 'Any' -and $app[$n].Program -eq 'Any' -and $svc[$n].Service -eq 'Any') {
+            throw "network policy: rule '$($r.DisplayName)' still allows all outbound traffic"
+        }
+    }
+    foreach ($p in Get-NetFirewallProfile -All) {
+        if ([string]$p.DefaultOutboundAction -ne 'Block' -or [string]$p.Enabled -ne 'True') {
+            throw "network policy: the $($p.Name) firewall profile did not take the block policy"
+        }
+    }
+    Write-Log "network policy applied (dns: $($dns -join ', '))"
+}
+
 function Write-Status([int]$ExitCode, [bool]$JobStarted, $BootstrapSeconds, [string]$Failure) {
     $status = [ordered]@{
         exit_code         = $ExitCode
@@ -125,6 +196,9 @@ $stderrLog = Join-Path $work 'runner.err.log'
 try {
     Write-Log 'bootstrap starting'
     $plan = Get-Content -LiteralPath (Join-Path $in 'plan.json') -Raw | ConvertFrom-Json
+
+    # First, before any tool or job code runs. A failure here fails the cycle.
+    if ($plan.network -and $plan.network.restricted) { Set-NetworkPolicy $plan.network }
 
     # The SYSTEM profile is not a usable home: point everything at guest-local disk.
     foreach ($d in $work, $toolsRoot, "$work\home", "$work\tmp", "$work\cache", "$work\jobs", "$work\toolcache", "$work\npm") {

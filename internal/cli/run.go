@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/camalot/forgejo-sbx-runner/internal/health"
 	"github.com/camalot/forgejo-sbx-runner/internal/launcher"
 	"github.com/camalot/forgejo-sbx-runner/internal/logfile"
+	"github.com/camalot/forgejo-sbx-runner/internal/metrics"
 	"github.com/camalot/forgejo-sbx-runner/internal/supervisor"
 )
 
@@ -38,7 +40,7 @@ func newRunCommand(a *app) *cobra.Command {
 			"because Windows Sandbox allows one instance per host. That includes a sandbox started by hand;\n" +
 			"pass --no-cleanup to refuse instead. Run `" + appName + " register` first; it creates the default tools.yml and downloads the tools if they are missing.\n\n" +
 			"While it runs it keeps <data_dir>\\health.json current (read it with `" + appName + " health`) and, when\n" +
-			"health.listen is set, serves GET /healthz on that loopback address. --log-file (or log.file) also\n" +
+			"health.listen is set, serves GET /healthz on that loopback address and, when metrics.listen is set, Prometheus metrics on GET /metrics. --log-file (or log.file) also\n" +
 			"writes the log to a size-rotated file; a Scheduled Task or service has no console, so\n" +
 			"`schedule register` and `service register` set it.",
 		Args: cobra.NoArgs,
@@ -173,6 +175,24 @@ func runSupervisor(ctx context.Context, a *app, logOut io.Writer, opts runOption
 		}()
 	}
 
+	observers := supervisor.Observers{rec}
+	if cfg.Metrics.Listen != "" {
+		col := metrics.New(version, metrics.Identity{Name: cfg.Forgejo.Name, Labels: cfg.Forgejo.Labels})
+		observers = append(observers, col)
+		ln, err := net.Listen("tcp", cfg.Metrics.Listen)
+		if err != nil {
+			return fmt.Errorf("listen for metrics on %s: %w", cfg.Metrics.Listen, err)
+		}
+		log.Info("serving metrics", "url", "http://"+ln.Addr().String()+"/metrics")
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := health.Serve(bg, ln, col.Handler()); err != nil {
+				log.Warn("the metrics endpoint stopped", "error", err)
+			}
+		}()
+	}
+
 	if !opts.noCleanup {
 		res, err := supervisor.Cleanup(ctx, drv, cfg.RunsDir(), false)
 		if err != nil {
@@ -181,12 +201,20 @@ func runSupervisor(ctx context.Context, a *app, logOut io.Writer, opts runOption
 		if !res.Empty() {
 			log.Warn("cleaned up after a previous run", "sandboxes", res.Sandboxes, "run_dirs", len(res.RunDirs))
 		}
+		// This run holds the host-wide lock, so no other supervisor here has a live runner of this name.
+		orphans, err := supervisor.CleanupRunners(ctx, client, false)
+		for _, r := range orphans {
+			log.Warn("deleted an orphaned Forgejo runner from a previous run", "id", r.ID, "uuid", r.UUID, "status", r.Status)
+		}
+		if err != nil {
+			log.Warn("could not remove orphaned Forgejo runners; `"+appName+" cleanup` retries", "error", err)
+		}
 	}
 
 	log.Info("starting", "forgejo", cfg.Forgejo.Instance, "forgejo_version", forgejoVersion, "scope", describeScope(cfg), "labels", cfg.Forgejo.Labels,
 		"boot_timeout", cfg.Timeouts.Boot, "max_idle", cfg.Timeouts.MaxIdle, "job_timeout", cfg.Timeouts.Job)
 	log.Info("each cycle: register a runner, boot a sandbox, install the tools, then wait for a job; the runner is online only once the tools are installed")
-	sup := supervisor.New(drv, client, prov, supervisor.Options{Timeouts: cfg.Timeouts, Logger: log, Observer: rec})
+	sup := supervisor.New(drv, client, prov, supervisor.Options{Timeouts: cfg.Timeouts, Logger: log, Observer: observers})
 	if err := sup.Run(ctx); err != nil {
 		return err
 	}

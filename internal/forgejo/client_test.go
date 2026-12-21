@@ -286,3 +286,81 @@ func TestTransportErrorsDoNotLeakToken(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func runnerJSON(id int, name, desc string, ephemeral bool) string {
+	return fmt.Sprintf(`{"id": %d, "uuid": "u-%d", "name": %q, "description": %q, "ephemeral": %t, "status": "offline"}`, id, id, name, desc, ephemeral)
+}
+
+func TestListFollowsPages(t *testing.T) {
+	s := newServer(t, func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+		if r.URL.Query().Get("limit") != "50" {
+			t.Errorf("limit = %q", r.URL.Query().Get("limit"))
+		}
+		var items []string
+		switch r.URL.Query().Get("page") {
+		case "1":
+			for i := 1; i <= 50; i++ {
+				items = append(items, runnerJSON(i, "x", "", false))
+			}
+		case "2":
+			items = append(items, runnerJSON(51, "x", "", false))
+		}
+		fmt.Fprint(w, "["+strings.Join(items, ",")+"]")
+	})
+	got, err := client(t, s).List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 51 || got[50].ID != 51 {
+		t.Errorf("got %d runners", len(got))
+	}
+	if len(s.reqs) != 2 || !strings.HasPrefix(s.reqs[0], "GET /api/v1/repos/acme/widgets/actions/runners|token tok123") {
+		t.Errorf("requests = %v", s.reqs)
+	}
+}
+
+func TestOrphansAreOnlyOurOwnEphemeralRunners(t *testing.T) {
+	s := newServer(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		fmt.Fprint(w, "["+strings.Join([]string{
+			runnerJSON(1, "windows-sbx", RunnerDescription, true),    // ours
+			runnerJSON(2, "windows-sbx", RunnerDescription, false),   // not ephemeral
+			runnerJSON(3, "other-host", RunnerDescription, true),     // another host's
+			runnerJSON(4, "windows-sbx", "a hand-made runner", true), // same name, not ours
+			runnerJSON(5, "windows-sbx", RunnerDescription, true),    // ours
+		}, ",")+"]")
+	})
+	got, err := client(t, s).Orphans(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].ID != 1 || got[1].ID != 5 {
+		t.Errorf("orphans = %+v", got)
+	}
+}
+
+func TestListReportsAForbiddenToken(t *testing.T) {
+	s := newServer(t, func(w http.ResponseWriter, _ *http.Request, _ map[string]any) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+	_, err := client(t, s).List(context.Background())
+	var he *HTTPError
+	if !errors.As(err, &he) || he.Status != http.StatusForbidden {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestRegisteredRunnersAreRecognisedAsOrphans(t *testing.T) {
+	// What Register sends is what Orphans looks for.
+	var sent map[string]any
+	s := newServer(t, func(w http.ResponseWriter, _ *http.Request, body map[string]any) {
+		sent = body
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"id": 1, "uuid": "u", "token": "t"}`)
+	})
+	if _, err := client(t, s).Register(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if sent["description"] != RunnerDescription {
+		t.Errorf("description = %v, want %q", sent["description"], RunnerDescription)
+	}
+}

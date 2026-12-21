@@ -52,6 +52,16 @@ func (c Config) Render() []byte {
 		fmt.Fprintf(&b, "  memory_in_mb: %d\n", c.Sandbox.MemoryInMB)
 	}
 	fmt.Fprintf(&b, "  network: %s # nat or restricted\n", yamlString(c.Sandbox.Network))
+	b.WriteString("  # With network: restricted the guest can reach the public internet and the Forgejo instance,\n")
+	b.WriteString("  # but not private addresses. List anything else it needs on a private network.\n")
+	if len(c.Sandbox.AllowHosts) == 0 {
+		b.WriteString("  # allow_hosts:\n  #   - packages.internal.example\n  #   - 10.20.0.0/24\n")
+	} else {
+		b.WriteString("  allow_hosts:\n")
+		for _, h := range c.Sandbox.AllowHosts {
+			fmt.Fprintf(&b, "    - %s\n", yamlString(h))
+		}
+	}
 
 	b.WriteString("\ntimeouts:\n")
 	fmt.Fprintf(&b, "  boot: %s\n", formatDuration(c.Timeouts.Boot))
@@ -87,6 +97,14 @@ func (c Config) Render() []byte {
 		b.WriteString("  # listen: 127.0.0.1:8099\n")
 	} else {
 		fmt.Fprintf(&b, "  listen: %s\n", yamlString(c.Health.Listen))
+	}
+
+	b.WriteString("\nmetrics:\n")
+	b.WriteString("  # Serve Prometheus metrics (GET /metrics) on a loopback address while `run` is active. Off when omitted.\n")
+	if c.Metrics.Listen == "" {
+		b.WriteString("  # listen: 127.0.0.1:9099\n")
+	} else {
+		fmt.Fprintf(&b, "  listen: %s\n", yamlString(c.Metrics.Listen))
 	}
 
 	return []byte(b.String())

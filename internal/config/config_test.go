@@ -162,6 +162,36 @@ func TestValidateRejectsInvalidSettings(t *testing.T) {
 			want: "sandbox.network",
 		},
 		{
+			name:   "allow host cannot be a URL",
+			change: func(c *Config) { c.Sandbox.AllowHosts = []string{"https://packages.example"} },
+			want:   "sandbox.allow_hosts[0]",
+		},
+		{
+			name:   "allow host cannot carry a port",
+			change: func(c *Config) { c.Sandbox.AllowHosts = []string{"ok.example", "packages.example:8080"} },
+			want:   "sandbox.allow_hosts[1]",
+		},
+		{
+			name:   "allow host cannot be a wildcard",
+			change: func(c *Config) { c.Sandbox.AllowHosts = []string{"*.example.com"} },
+			want:   "sandbox.allow_hosts[0]",
+		},
+		{
+			name:   "allow host cannot be a list in one entry",
+			change: func(c *Config) { c.Sandbox.AllowHosts = []string{"a.example,b.example"} },
+			want:   "sandbox.allow_hosts[0]",
+		},
+		{
+			name:   "allow host cannot be empty",
+			change: func(c *Config) { c.Sandbox.AllowHosts = []string{""} },
+			want:   "sandbox.allow_hosts[0]",
+		},
+		{
+			name:   "allow host needs a valid CIDR",
+			change: func(c *Config) { c.Sandbox.AllowHosts = []string{"10.0.0.0/40"} },
+			want:   "sandbox.allow_hosts[0]",
+		},
+		{
 			name:   "log size must be positive",
 			change: func(c *Config) { c.Log.MaxSizeMB = 0 },
 			want:   "log.max_size_mb",
@@ -192,6 +222,16 @@ func TestValidateRejectsInvalidSettings(t *testing.T) {
 			want:   "loopback",
 		},
 		{
+			name:   "metrics listen refuses a public address",
+			change: func(c *Config) { c.Metrics.Listen = "0.0.0.0:9099" },
+			want:   "metrics.listen",
+		},
+		{
+			name:   "metrics and health cannot share an address",
+			change: func(c *Config) { c.Metrics.Listen, c.Health.Listen = "127.0.0.1:8099", "127.0.0.1:8099" },
+			want:   "different addresses",
+		},
+		{
 			name: "non-positive boot timeout",
 			change: func(c *Config) {
 				c.Timeouts.Boot = 0
@@ -208,6 +248,17 @@ func TestValidateRejectsInvalidSettings(t *testing.T) {
 				t.Fatalf("Validate() error = %v, want substring %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestValidateAcceptsAllowHostForms(t *testing.T) {
+	cfg := Defaults()
+	cfg.Sandbox.Network = "restricted"
+	cfg.Sandbox.AllowHosts = []string{
+		"packages.internal.example", "Cache-1.example.com.", "localhost", "10.20.30.40", "10.20.0.0/24", "fd00::1", "fd00::/8",
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() = %v, want nil", err)
 	}
 }
 
@@ -257,6 +308,16 @@ func TestValidateAcceptsLoopbackHealthListen(t *testing.T) {
 		cfg.Health.Listen = addr
 		if err := cfg.Validate(); err != nil {
 			t.Errorf("health.listen %q: %v", addr, err)
+		}
+	}
+}
+
+func TestValidateAcceptsLoopbackMetricsListen(t *testing.T) {
+	for _, addr := range []string{"", "127.0.0.1:9099", "localhost:9099", "[::1]:9099"} {
+		cfg := Defaults()
+		cfg.Metrics.Listen = addr
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("metrics.listen %q: %v", addr, err)
 		}
 	}
 }

@@ -126,7 +126,7 @@ func (k launcherKind) registerCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := a.readiness(ctx, out, user, "registered"); err != nil {
+			if err := a.readiness(ctx, out, user, "registered", k.logonRight()); err != nil {
 				return err
 			}
 			if spec.Password, err = a.readPassword(cmd, passwordStdin, user); err != nil {
@@ -150,6 +150,14 @@ func (k launcherKind) registerCommand(a *app) *cobra.Command {
 	}
 	_ = cmd.MarkFlagRequired("user")
 	return cmd
+}
+
+// logonRight is the logon right the launcher's account needs.
+func (k launcherKind) logonRight() doctor.LogonRight {
+	if k.task {
+		return doctor.BatchLogon
+	}
+	return doctor.ServiceLogon
 }
 
 func (k launcherKind) startCommand(a *app) *cobra.Command {
@@ -176,7 +184,7 @@ func (k launcherKind) startCommand(a *app) *cobra.Command {
 				_, _ = fmt.Fprintf(out, "The %s is already running.\n", self.Kind())
 				return nil
 			}
-			if err := a.readiness(ctx, out, st.User, "started"); err != nil {
+			if err := a.readiness(ctx, out, st.User, "started", k.logonRight()); err != nil {
 				return err
 			}
 			if err := self.Start(ctx); err != nil {
@@ -383,7 +391,7 @@ func (a *app) ownSID() (string, error) {
 // readiness runs the checks that must pass before a launcher is registered or
 // started, prints every result, and fails if any check failed. verb is what
 // did not happen ("registered" or "started"), for the error message.
-func (a *app) readiness(ctx context.Context, out io.Writer, user, verb string) error {
+func (a *app) readiness(ctx context.Context, out io.Writer, user, verb string, right doctor.LogonRight) error {
 	cfg := a.cfg
 	env := a.doctorEnv(a.newDriver(cfg))
 
@@ -405,11 +413,17 @@ func (a *app) readiness(ctx context.Context, out io.Writer, user, verb string) e
 	}
 	checks = doctor.WithoutWSBRun(env, checks)
 	checks = append(checks, doctor.AccountChecks(env, user, a.sidOf, describe)...)
+	// These only ever warn: the rights policy and another account's files cannot
+	// always be read from here, and a wrong FAIL would block a working setup.
+	checks = append(checks, doctor.LogonRightCheck(env, user, a.sidOf, right))
+	if !ownAccount {
+		checks = append(checks, doctor.OtherAccountChecks(env, user)...)
+	}
 
 	results := doctor.RunAll(ctx, checks)
 	doctor.Print(out, results)
 	if !ownAccount {
-		_, _ = fmt.Fprintf(out, "Not checked from this account: the API token, Forgejo access, the tool cache and xget belong to %s.\n"+
+		_, _ = fmt.Fprintf(out, "Not checked from this account: the API token's contents, Forgejo access, the tool cache's contents and xget belong to %s.\n"+
 			"Run `%s doctor` as %s to check them.\n", user, appName, user)
 	}
 	_, _ = fmt.Fprintf(out, "Not run here: `wsb` itself. It appears not to work from an elevated prompt, so run `%s doctor --smoke` from a normal prompt as %s.\n", appName, user)

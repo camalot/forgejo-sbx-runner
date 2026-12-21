@@ -33,10 +33,12 @@ written as hyphens:
 | `--tools.profiles` (comma-separated or repeated) | `tools.profiles` |
 | `--sandbox.memory-in-mb` | `sandbox.memory_in_mb` |
 | `--sandbox.network` | `sandbox.network` |
+| `--sandbox.allow-hosts` | `sandbox.allow_hosts` |
 | `--log.file` | `log.file` |
 | `--log.max-size-mb` | `log.max_size_mb` |
 | `--log.max-files` | `log.max_files` |
 | `--health.listen` | `health.listen` |
+| `--metrics.listen` | `metrics.listen` |
 | `--timeouts.boot` | `timeouts.boot` |
 | `--timeouts.max-idle` | `timeouts.max_idle` |
 | `--timeouts.job` | `timeouts.job` |
@@ -75,6 +77,11 @@ sandbox:
   # Windows Sandbox defaults to its platform memory allocation when omitted.
   # memory_in_mb: 8192
   network: nat # nat or restricted
+  # With network: restricted the guest can reach the public internet and the Forgejo instance,
+  # but not private addresses. List anything else it needs on a private network.
+  # allow_hosts:
+  #   - packages.internal.example
+  #   - 10.20.0.0/24
 
 timeouts:
   boot: 120s
@@ -101,9 +108,52 @@ sandbox boot timeout, a 30-minute idle limit, a 3-hour job timeout, and the
 commands that connect to Forgejo; they may be omitted for commands that do not
 need a connection.
 
-`sandbox.network: restricted` is accepted by the file format but not
-implemented yet: the provisioner refuses it rather than silently running with
-full network access. Use `nat`.
+## Restricted network
+
+By default (`sandbox.network: nat`) the sandbox sits behind a virtual NAT and can
+reach everything the host can, **including other machines on your LAN**. On the
+development host a default sandbox could open SSH, SMB and HTTP connections to
+LAN machines.
+
+`sandbox.network: restricted` makes `bootstrap.ps1` apply guest firewall rules
+before it installs any tool or starts the runner:
+
+- Allowed: the public internet (everything outside the ranges below), DNS to the
+  guest's resolvers, the Forgejo instance (always, by host name or address), and
+  every entry in `sandbox.allow_hosts`.
+- Blocked: private and local address ranges: `10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `169.254.0.0/16` (link-local), `100.64.0.0/10` (CGNAT, which
+  includes Tailscale), IPv6 outside `2000::/3`, and multicast. The NAT gateway,
+  which is the host, is inside `172.16.0.0/12`, so the guest cannot reach host
+  services either, except DNS on port 53.
+
+```yaml
+forgejo:
+  instance: https://git.corp.example   # always allowed, even if it is 10.x
+sandbox:
+  network: restricted
+  allow_hosts:
+    - packages.corp.example            # a name: resolved in the guest when the cycle starts
+    - 10.20.30.40                      # an address
+    - 10.50.0.0/24                     # a range
+```
+
+Each entry is a host name, an IP address or a CIDR range: no URLs, ports or
+wildcards (the file is refused with the entry's position if one is malformed).
+All ports on an allowed address are open. Names are resolved once per cycle, so
+a name whose address changes mid-job is not followed; this only matters for
+private destinations, since public addresses are already allowed. `allow_hosts`
+is ignored with `nat`.
+
+If a name in the list does not resolve, or the firewall cannot be configured,
+the cycle fails (exit code 70 in `status.json`, with the name in the error)
+instead of running unrestricted.
+
+This is **defence in depth, not a boundary**: a job runs as an administrator in
+the guest and can remove the rules. It stops accidental and opportunistic
+access to the LAN, not a job written to defeat it. It adds roughly 5-6 seconds
+to each cycle's bootstrap. Verified in a real Windows Sandbox on one host (see
+[wsb-findings.md](wsb-findings.md)); not yet run under the service account.
 
 ## Forgejo access
 
@@ -153,6 +203,65 @@ While `run` is active it keeps `<data_dir>\health.json` current, and `sbx-runner
 unless the runner is healthy. `health.listen` additionally serves `GET /healthz` from the running process: 200 when
 healthy, 503 otherwise, with the report as JSON. The address must be a loopback address (`127.0.0.1`, `[::1]` or
 `localhost`) because the endpoint has no authentication, and a port that is already taken stops `run` at startup.
+
+## Metrics
+
+`metrics.listen` (off by default) serves Prometheus metrics at `GET /metrics` from the running process. Like
+`health.listen` it must be a loopback address (no authentication), must differ from `health.listen`, and a port that is
+taken stops `run` at startup.
+
+```yaml
+metrics:
+  listen: 127.0.0.1:9099
+```
+
+Prometheus scrape config (the scraper must run on this host, or use a local forwarder; not yet tested on a real host):
+
+```yaml
+scrape_configs:
+  - job_name: sbx-runner
+    static_configs:
+      - targets: ["127.0.0.1:9099"]
+```
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `sbx_runner_build_info{version}` | gauge | always 1 |
+| `sbx_runner_start_time_seconds` | gauge | when this process started |
+| `sbx_runner_state{state}` | gauge | 1 for the current state (`registering`, `booting`, `waiting-for-job`, `running-job`, `tearing-down`, `backing-off`, `stopped`) |
+| `sbx_runner_state_duration_seconds{state}` | histogram | time per visit to a state; `running-job` is the job duration, `waiting-for-job` includes the tool installs and the wait for a job |
+| `sbx_runner_cycles_total{outcome}` | counter | finished cycles: `job`, `idle-timeout`, `job-timeout`, `failed`, `canceled`. A cycle is **not** a job: most cycles end in `idle-timeout` or `failed` without running one |
+| `sbx_runner_jobs_handled_total` | counter | jobs this runner picked up, whatever their result (Forgejo has the result). Use this for "how many jobs did this host run" |
+| `sbx_runner_bootstrap_seconds` | gauge | guest bootstrap time (tool installs) of the latest cycle that reported it; 0 until one has |
+| `sbx_runner_bootstrap_duration_seconds` | histogram | the same, per cycle. A cycle whose bootstrap never finished reports nothing and is not counted. DESIGN.md §8.1 budgets 60 s |
+| `sbx_runner_consecutive_failures` | gauge | cycles in a row that could not run a job or failed teardown (what `health` calls `failing` at 3) |
+| `sbx_runner_teardown_failures_total` | counter | cycles whose teardown left something behind |
+| `sbx_runner_last_success_timestamp_seconds` | gauge | last cycle that did not fail; 0 if none |
+
+Go runtime and process metrics (`go_*`, `process_*`) are included.
+
+**Every series carries two labels** so one dashboard can cover several hosts: `runner` (the `forgejo.name` value) and
+`runner_labels` (the `forgejo.labels` joined by commas, for example `windows-latest,gpu`). The labels are one string, so
+filter with a regular expression, anchored on the commas so that `gpu` does not match `gpu-large`:
+
+```promql
+sbx_runner_jobs_handled_total{runner_labels=~"(.*,)?gpu(,.*)?"}
+sum by (runner) (increase(sbx_runner_jobs_handled_total[1d]))
+histogram_quantile(0.9, sum by (le) (rate(sbx_runner_bootstrap_duration_seconds_bucket{runner="host-a"}[1h])))
+```
+
+Give each host a different `forgejo.name`, or their series are indistinguishable.
+ A cycle whose job fails in Forgejo is still
+`outcome="job"`: the exit code is not the job's result (DESIGN.md §14.2). Example alerts:
+
+```yaml
+- alert: SbxRunnerFailing
+  expr: sbx_runner_consecutive_failures >= 3
+  for: 5m
+- alert: SbxRunnerDown
+  expr: absent(sbx_runner_build_info)
+  for: 5m
+```
 
 ## Tools
 

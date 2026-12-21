@@ -94,6 +94,55 @@ interactive session.
   anyway, since that costs nothing.
 - `start` took about 2 s with a warm host, against about 12 s the first time.
 
+## Guest networking (observed 2026-12-20, one host)
+
+Checked with `<Networking>Default</Networking>`, the value the provisioner
+writes. It behaves as enabled: the guest got an address and reached the
+internet, so the open question about `Default` is resolved.
+
+- Layout: one Hyper-V NIC on the host's "Default Switch" NAT. The guest was
+  `172.29.212.x/20`; the host was the default gateway, the DHCP server and the
+  only DNS server (`172.29.208.1`), plus three `fec0:` IPv6 DNS addresses. The
+  subnet is random per boot of the Default Switch, and is inside `172.16.0.0/12`.
+- **With no policy the guest reaches the host's LAN.** From a default sandbox,
+  TCP connects succeeded to LAN machines (`192.168.2.x`) on ports 22, 53, 80, 443
+  and 445. It could not reach host services on the NAT gateway address, because
+  the host's own firewall rejected them; that is the host's doing, not the
+  sandbox's.
+- **The image has an allow-all outbound firewall rule.** `Container: allow
+  outbound` (interface-scoped, enabled, profile Any, no program, no remote
+  restriction) exists next to `Container: allow inbound` and two ICMP echo rules.
+  The firewall profiles' `DefaultOutboundAction` is `NotConfigured`. Setting the
+  default to `Block` alone changed nothing: every private target stayed
+  reachable until that rule was disabled. After disabling it, the default block
+  worked.
+- Block rules beat allow rules in Windows Firewall, so "allow Forgejo, then block
+  RFC1918" cannot be written as rules. The policy is a default-deny with allow
+  rules instead (DESIGN.md §16.7).
+- `Get-NetFirewallRule | Get-NetFirewallAddressFilter` per rule is slow (about
+  0.35 s a rule, 35 s for the policy). `Get-NetFirewallAddressFilter -All`, and
+  the port, application and service equivalents, each take about 0.1 s and join
+  on `InstanceID` = the rule `Name`.
+- **A file added to a read-only mapped folder after boot was not visible in the
+  guest** (`dir C:\sbx\in` listed only the file present at start), while a file
+  added to a read-write folder was. The provisioner writes `in\` before boot, so
+  it is unaffected, but test scripts must be present before `wsb start`.
+- `wsb exec ... -c "powershell ... -File x.ps1 -Allow a,b"` passes `a,b` as one
+  string; split it in the script.
+
+## Rights and file visibility (observed 2026-12-20, one host)
+
+- `secedit /export /cfg <file> /areas USER_RIGHTS` from a **non-elevated** prompt exits non-zero and writes no file, so a
+  rights check must treat that as "could not read", not as "no rights". Run elevated (two hosts), it succeeds and writes a
+  UTF-16 file with a byte-order mark: `[Privilege Rights]` lines like `SeBatchLogonRight = *S-1-5-32-544,*S-1-5-32-551`,
+  SIDs prefixed with `*`, some principals by bare name (`rconr`, `Guest`), and no line for a right nobody holds.
+- **A default install grants "Log on as a batch job" only to Administrators (S-1-5-32-544), Backup Operators (-551),
+  Performance Log Users (-559) and IIS_IUSRS (-568).** A new standard local user has neither it nor "Log on as a
+  service", so the operator must grant it (setup.md step 4).
+- `os.Stat` (Go) on a file whose ACL denies the caller read-attributes and read-control still succeeded and gave the
+  size, because it reads the directory entry. A missing file gave `ErrNotExist`. So "exists" is visible even where the
+  contents are not.
+
 ## Summary of exit codes
 
 | Command | Condition | `wsb.exe` exit | Output |
@@ -116,9 +165,6 @@ interactive session.
   empty right away, but did not test a restart. sandbox-mcp waits about 3
   seconds.
 - What `wsb list` reports while a sandbox is still shutting down.
-- Whether the `Networking` value `Default` (used by the provisioner, per
-  Microsoft's configuration docs) behaves as the design's `Enable`. The tests so
-  far ran with networking disabled.
 
 Resolved since the first version of this file: Go's argument quoting does
 survive `wsb.exe`. The integration test runs commands with spaces and nested
@@ -136,6 +182,16 @@ against a stub `forgejo-runner.exe`: tool cache, `Prepare`, mapped folders,
 
 ```
 SBX_WSB_INTEGRATION=1 go test -p 1 ./internal/sandbox/ ./internal/provision/ -run "TestWSBIntegration|TestSandboxEndToEnd" -v
+```
+
+`TestSandboxNetworkPolicy` (package `provision`) runs the real `bootstrap.ps1`
+twice, with `nat` and with `restricted`, and probes three private `host:port`
+targets and the internet from inside the guest. Give it addresses on your LAN
+that the guest can reach: the Forgejo stand-in, one listed in
+`sandbox.allow_hosts`, and one that must be blocked.
+
+```
+SBX_WSB_INTEGRATION=1 SBX_TEST_NET_FORGEJO=192.168.2.4:80 SBX_TEST_NET_EXTRA=192.168.2.7:80 SBX_TEST_NET_BLOCKED=192.168.2.3:445 go test -p 1 ./internal/provision/ -run TestSandboxNetworkPolicy -v
 ```
 
 **Use `-p 1`.** Windows Sandbox allows one instance, and without it Go runs the

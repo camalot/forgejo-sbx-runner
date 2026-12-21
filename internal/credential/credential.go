@@ -39,6 +39,10 @@ func (s *Store) path(name string) (string, error) {
 	return filepath.Join(s.dir, name+".dpapi"), nil
 }
 
+// Path returns the file that holds the secret stored under name, so callers
+// can check that it exists without decrypting it.
+func (s *Store) Path(name string) (string, error) { return s.path(name) }
+
 // Save encrypts secret and stores it under name, replacing any previous value.
 //
 // Machine-scope DPAPI lets any process on this host decrypt the data, because

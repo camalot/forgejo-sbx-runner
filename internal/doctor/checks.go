@@ -52,6 +52,15 @@ type Env struct {
 	XGet *provision.XGetProvider
 	// Forgejo builds a client for the token. Nil skips the Forgejo checks.
 	Forgejo func(token string) (ForgejoChecker, error)
+	// Stat reads file metadata. The default is os.Stat; tests replace it.
+	Stat func(path string) (os.FileInfo, error)
+}
+
+func (e *Env) stat(path string) (os.FileInfo, error) {
+	if e.Stat != nil {
+		return e.Stat(path)
+	}
+	return os.Stat(path)
 }
 
 func (e *Env) ps(ctx context.Context, script string) (string, error) {

@@ -1,6 +1,6 @@
 # Design Spec: Sandboxed Forgejo Runner on Windows (`sbx-runner`)
 
-Status: Draft v0.4 — 2026-12-15 (maintainer answers and `wsb` field notes folded in, see §12, §14)
+Status: Draft v0.5 — 2026-12-20 (remaining work and user documentation plan added, see §16)
 Audience: the maintainer of this repo (implementation spec)
 
 ## 1. Goal
@@ -224,7 +224,8 @@ Single module, `cmd/sbx-runner`, internal packages:
 | `internal/supervisor` | State machine in §4.1, timeouts, backoff, signals. |
 | `internal/provision` | Build run dir, render guest `config.yml`, `bootstrap.ps1`, toolchain share layout, `tools.yml` manifest download + SHA-256 verify (§8.1). |
 | `internal/doctor` | Host readiness checks behind `sbx-runner doctor`, plus the opt-in `--smoke` sandbox boot, and the account checks used by `schedule`/`service` (§15.3). |
-| `internal/health` | The health file `run` keeps current, the verdict on it (`ok`, `failing`, `stale`, `stopped`), and the optional loopback `/healthz` endpoint (§15.7). The Windows Event Log is **not built**. |
+| `internal/health` | The health file `run` keeps current, the verdict on it (`ok`, `failing`, `stale`, `stopped`), and the optional loopback `/healthz` endpoint (§15.7). The Windows Event Log is out of scope. |
+| `internal/metrics` | Prometheus exporter: a `supervisor.Observer` that derives its metrics from state changes and finished cycles, and the `/metrics` handler (§16.5). |
 | `internal/logfile` | Size-rotated log file for unattended runs (§15.6). |
 | `internal/instance` | The host-wide "one `run`" lock and the stop event, as named kernel objects (§15.5). |
 | `internal/launcher` | Scheduled Task and Windows service backends behind one interface, and the service handler (§15). |
@@ -254,7 +255,7 @@ free disk on `Q:`.
 |---|---|
 | Host FS | Only mapped folders. `tools\`, `in\` read-only; `out\` RW but contains only status/logs; **no job workspace on a share**. Mappings via `wsb share` with RO default. |
 | Clipboard, printer, audio, video | Disabled in config XML (as sandbox-mcp does). |
-| Host network | Guest is NAT'd behind a virtual switch and **can reach the host LAN by default** (F7). Default policy: bootstrap applies guest firewall rules **before** starting the runner, in this order: allow Forgejo (`git.bit13.com`, which may be an RFC1918 address) and cache/package endpoints, then block RFC1918, link-local and the NAT gateway/host. Setting is per-label/per-config (`network: nat | restricted`). Guest admin can undo guest firewall rules, so treat as defence-in-depth, not a boundary. |
+| Host network | Guest is NAT'd behind a virtual switch and **can reach the host LAN by default** (F7). Opt-in policy (`sandbox.network: restricted`, built, §16.7): bootstrap applies guest firewall rules **before** installing tools or starting the runner. Windows Firewall lets a block rule beat an allow rule, so the policy is a default-deny: allow the public ranges, DNS to the resolvers, Forgejo (which may be an RFC1918 address) and `sandbox.allow_hosts`; everything else, including RFC1918, link-local and the NAT gateway/host, falls to the block default. Setting is per-config (`network: nat | restricted`). Guest admin can undo guest firewall rules, so treat as defence-in-depth, not a boundary. |
 | Credentials | Ephemeral runner token only (§5). Secrets from Forgejo are delivered to the job by Forgejo as today; same trust as any runner. |
 | Persistence | None; guest disk discarded. Only the optional `cache\` share persists — treat as untrusted (key by repo, no executables auto-run from it). |
 | Share abuse | Guest admin can read RO shares: nothing sensitive may be placed in `tools\`/`in\` besides the single-use token. |
@@ -441,7 +442,7 @@ backend steps run as `NT AUTHORITY\SYSTEM`, not as the auto-signed-in
   (`install-task`, §14 checklist, as the §13 account), `doctor`, health, cleanup of orphaned run dirs/sandboxes
   at startup, backoff, network policy, pinned toolchain provisioning, updating
   `install.ps1` and `config.yml` templates in this repo.
-- **Phase 3 — Hardening/Scale**: cache share, metrics, Hyper-V driver.
+- **Phase 3 — Hardening/Scale**: cache share, Prometheus metrics. (The Hyper-V driver and the Event Log were dropped from scope on 2026-12-20.)
 
 Repo changes at Phase 2: replace `xget install shanselman/sandbox-mcp` (not
 needed at runtime) in `install.ps1` with the `sbx-runner` binary; keep the
@@ -581,7 +582,9 @@ confirmed in Phase 0 (§10). F-numbers are referenced above.
 - **F7. Networking.** With networking enabled the guest sits behind a virtual
   NAT and can reach the LAN (including Forgejo); block private ranges via
   guest firewall rules in bootstrap, after allow-listing Forgejo. Guest admin
-  can undo this: defence-in-depth only (§7).
+  can undo this: defence-in-depth only (§7). Built and verified in a real
+  sandbox (§16.7): the image's `Container: allow outbound` rule must be
+  disabled first, or the policy does nothing.
 - **F8. One-job mode.** The notes mention `one-job` or `daemon --once`;
   we verified `one-job` upstream, and `daemon --once` was not seen; use
   `one-job`.
@@ -686,7 +689,9 @@ the `install-task` / `install-service` names used in §5, §11 and D6.
 ### 15.3 Readiness gate
 
 `register` and `start` print one list of checks and, if any is a FAIL, register or start nothing; every failure is in
-that one list. The checks are the `doctor` checks plus three account checks:
+that one list. The checks are the `doctor` checks plus the account checks below. **Only warnings are added by the
+rights and cross-account checks: they never FAIL**, because what they cannot see is not proof of a problem, and a wrong
+FAIL would block a working setup.
 
 - `account`: the account exists and is a user (FAIL otherwise).
 - `account-rights`: WARN if it is a local administrator (D6 wants a standard user, but `wsb` may need more, spike 2).
@@ -699,16 +704,32 @@ gate therefore only checks that `wsb.exe` is installed (`wsb-installed`) and tel
 `sbx-runner doctor --smoke` from a normal prompt as the account. `doctor` itself adds a hint to the `wsb` failure when it
 sees `Cancelled`.
 
-**Deviation from the original plan.** The API token, the tool cache and the pinned xget belong to the account that
-wrote them (`credentials\` and `toolcache\` are ACL'd to it and SYSTEM), so an administrator running
-`schedule register` cannot read them. The gate therefore runs the full `doctor` set (token, Forgejo, tool cache, xget)
-**only when the command is run as the target account**. Otherwise it runs the account-independent host checks, prints
-that the rest were not checked, and says to run `sbx-runner doctor` as the account.
+**Run as a different account (built 2026-12-20, C3).** The API token, the tool cache and the pinned xget belong to
+the account that wrote them (`credentials\` and `toolcache\` are ACL'd to it and SYSTEM), so an administrator running
+`schedule register` cannot decrypt or hash them. The gate runs the full `doctor` set (token, Forgejo, tool cache, xget)
+**only when the command is run as the target account**. Otherwise it runs the account-independent host checks and two
+metadata-only checks, both WARN at worst, that say what could and could not be seen:
 
-Also **not checked**: whether the account holds the "Log on as a batch job" or "Log on as a service" right. Reading
-user rights needs the LSA API or `secedit`, and neither was built. A missing right shows up as a logon failure:
-`schedule status` decodes 0x8007052E and 0x80070569, `service start` names the missing right, and `service register`
-says so when it succeeds.
+- `api-token-file`: OK if a token file exists (size only; "not decrypted or tried against Forgejo from this account"),
+  WARN if it is missing or cannot be seen, with the `register` command to run as the account.
+- `tool-cache-files`: the manifest's selected tools are looked up in the cache by file size; WARN names what is missing
+  or hidden and says to run `tools sync` and `doctor` as the account. Hashes are not re-checked.
+
+Observed on Windows: Go's `os.Stat` reports a file's existence and size from its directory entry even when the file's
+own ACL denies the caller, so from an administrator shell the common result is "exists", which is accurate.
+
+**`logon-right` (built 2026-12-20, C3).** WARN-only. `register` and `start` ask whether the account holds "Log on as a
+batch job" (Scheduled Task) or "Log on as a service" (service), by launcher kind. The script exports the effective
+policy with `secedit /export /areas USER_RIGHTS` (needs the elevated prompt these commands already require), lists the
+local groups the account is a direct member of, and counts a grant to the account's SID or name, to one of those
+groups, or to Everyone / Authenticated Users. A matching `SeDeny...LogonRight` entry is reported as a deny, which
+overrides any grant. A WARN gives the symptom (0x8007052E / 0x80070569 for the task, error 1069 for the service) and the
+`secpol.msc` path. Limits: only local groups and direct membership are resolved, so a right granted through a domain
+group or a nested group is not seen (the warning says so); `secedit` failing (not elevated) is a WARN. **The parser was
+tested against real elevated `secedit` output from two Windows 11 hosts** (excerpt in `internal/doctor/rights_test.go`):
+spaces around `=`, `*`-prefixed SIDs, some principals by bare name, absent lines for rights nobody holds. On both, the
+batch right goes only to Administrators, Backup Operators, Performance Log Users and IIS_IUSRS, so a new standard
+service account will normally get this warning until the right is granted (setup.md step 4).
 
 ### 15.4 Account and password
 
@@ -780,8 +801,144 @@ is taken stops `run` with an error instead of quietly running without it. It rea
 ### 15.8 Still open
 
 1. **Spike 1:** whether `wsb` works headless from a task or service with the dedicated account, and whether the account
-   needs the batch/service logon right. `--highest-privileges` is probably harmful (`wsb` failed when elevated). `doctor` has no check for it.
-2. The logon-right check (15.3), and checking the token and tool cache for the account from an administrator shell.
+   needs the batch/service logon right. `--highest-privileges` is probably harmful (`wsb` failed when elevated). The gate now warns when the right is not found (15.3).
+2. ~~The logon-right check and the token and tool-cache checks from an administrator shell~~: built as WARN-only (15.3); run it once from an elevated prompt (V3).
 3. The lock and the stop event across two different accounts (the DACL is written to allow it; not tested).
-4. Windows Event Log entries.
+4. ~~Windows Event Log entries~~: out of scope.
 5. If Forgejo is down for longer than the three restarts cover, the task or service stays failed until started again.
+
+## 16. Remaining work (reviewed 2026-12-20)
+
+Phase 1 (MVP) and most of Phase 2 are built and unit-tested. What is left falls into four groups. The ordering and the
+day-to-day tracking live in [HANDOFF.md](HANDOFF.md); this section is the scope. Nothing here is described as working
+until it has been run on a real host.
+
+### 16.1 Verification (no new code expected, but results may force fixes)
+
+| # | Item | Answers | Where recorded |
+| --- | --- | --- | --- |
+| V1 | A queued workflow runs to a **passing** result in a sandbox (the first job exited 0, its steps were not checked). Include a `actions/checkout` step and a `shell: bash` step. | R1, R2, `file:///C:/sbx/in/token` URL form, job pick-up log line | wsb-findings.md, §14.2 |
+| V2 | `schedule register/start/stop/unregister` for real, as the dedicated account, with no one logged on, across a reboot (spike 1). Then the same for `service`. | D6, F1, F2, F3, F4, §15.8 items 1 and 5 | wsb-findings.md, §15 |
+| V3 | Rights the account needs for `wsb` (batch/service logon right, group membership; spike 2) and the first-run setup (F2). | §13 item 4 | setup.md steps 4 and 6 |
+| V4 | `Global\sbx-runner-run` and `Global\sbx-runner-stop` between an administrator and the `sbx-runner` account. | §15.5, §15.8 item 3 | §15.5 |
+| V5 | PortableGit extraction time inside a sandbox; boot-to-polling against the 60 s budget (§8.1). | spike 4 | runner-flow.md |
+| V6 | Label clash with the old runner (`windows-latest` on both) and a distinct test label. | D4 | setup.md step 10 |
+
+### 16.2 Code still to write
+
+| # | Item | Notes |
+| --- | --- | --- |
+| C1 | `sandbox.network: restricted` (F7): guest firewall policy in `bootstrap.ps1`. | **Built** 2026-12-20 (§16.7). Verified in a real sandbox on one host. |
+| C2 | Forgejo runners orphaned by a supervisor crash. | **Built** 2026-12-20 (§16.6). |
+| C3 | Readiness gate: logon-right check, and token and tool-cache checks from an administrator shell (§15.3). | **Built** 2026-12-20, warnings only (owner's decision: hint, never fail). The elevated `secedit` output was not observed. |
+| C4 | Label-to-profile mapping (§8.1): `tools.profiles` selects profiles for the whole runner today; per-label profiles are not built. | Only needed once there is more than one label. |
+| C5 | PowerShell 7 in the guest (HANDOFF decision: winget serves an MSIX the guest cannot install). Source from an MSI or zip, or document the Windows PowerShell fallback as final. | Also decides Q6. |
+| C6 | `tools update` downloads each tool once to hash it and `tools sync` again. Share the download. | Minor. |
+| C7 | ~~Windows Event Log~~ | **Out of scope** (2026-12-20). The log file and `health` cover the need; re-add if a use case appears. |
+| C8 | `cache\` share and `cleanup --cache` (§8.1 Tier 2, Phase 3). | Untrusted share; key by repo. |
+| C9 | **Prometheus-compatible metrics exporter** (`GET /metrics`) | **Built** 2026-12-20 (§16.5); not yet scraped by a real Prometheus. The Hyper-V driver is **out of scope**: Windows Sandbox works for the use cases; re-add if concurrency is needed. |
+| C10 | ~~Update `.reference/` scripts~~ | **Out of scope** (2026-12-20): `.reference/` is reference material, not part of the project. |
+| C11 | Release: confirm GoReleaser and the scoop bucket publish a tag end to end (`task release:dry-run` only renders the manifest). | Needed before the install docs can be true. |
+
+### 16.3 Decisions still open
+
+- Q6: the baseline tools beyond the shipped defaults (follows C5).
+- Q7: fork PRs and untrusted code. Until decided, the documentation states the safe default (§12) prominently.
+- Whether `register` keeps refusing while the other launcher is registered (§15.5), and whether C3 is built.
+
+### 16.4 User documentation to write (with examples)
+
+The existing docs are written for the maintainer and for first-time host setup. Missing is documentation for the people
+who use the runner and the people who keep it running. Every example must be run, or marked "not yet tested on a real
+host" (AGENTS.md). Examples are the point of this group: each page below shows real commands with their expected output,
+and each workflow snippet is one that was pushed to a real Forgejo and passed.
+
+| # | Document | Audience | Contents, with examples |
+| --- | --- | --- | --- |
+| D1 | `README.md` quick start | anyone arriving | What it is in three sentences, install (scoop, release zip), the shortest path from nothing to a passing job: `config init`, `register`, `tools sync`, `run`, a 10-line workflow. A diagram link to runner-flow.md. |
+| D2 | `docs/workflows.md` workflow author guide | people writing `.forgejo/workflows` | `runs-on` label usage; what is in the guest (tools, shells, user is SYSTEM, `C:\work`); installing more at job time (`choco`, direct download, `actions/setup-*`) and what is lost afterwards; no Docker, no reboots, no winget or Store; secrets; `shell: bash` and `shell: pwsh` fallbacks; timeouts (`timeouts.job`, `timeouts.max_idle`); the startup gap (jobs wait about 40 s between cycles); **worked workflows**: hello world, checkout and build a Go and a Node project, upload artifacts, a job that needs an extra tool, and a job that fails on purpose to show the log. |
+| D3 | `docs/commands.md` CLI reference | operators | Every command and flag, one example each, with sample output: `config init/show`, `register`, `tools *`, `run`, `cleanup --dry-run`, `doctor [--smoke]`, `health [--json]`, `schedule *`, `service *`, `version`. Exit codes. Which commands need elevation and which account to run as. |
+| D4 | `docs/operations.md` runbook | operators | Day 2: start, stop and restart; reading `sbx-runner.log` and `health`; a monitor polling `/healthz`; upgrading sbx-runner and re-pinning tools (`tools update`, `tools diff`); rotating the API token and the account password (unregister and register again); moving to a new host; removing a runner completely; what to do after a crash or a power loss (`cleanup`, orphaned runners in Forgejo); log and disk housekeeping. |
+| D5 | `docs/troubleshooting.md` | everyone | Symptom-first: "job stays queued", "runner is offline in Forgejo", "job went to the old runner", "sandbox does not boot", "tool install failed", "health says stale". Each with the exact log line to look for and the fix. Absorbs and extends the table in setup.md. |
+| D6 | `docs/security.md` | operators and reviewers | The threat model in plain language: what the sandbox protects against and what it does not (§7), choosing the scope, why fork PRs are unsafe by default (Q7), what lives in `tools\` and `in\`, the account's rights, the `restricted` network policy once C1 exists. Example: a safe Forgejo repository setting for fork PRs. |
+| D7 | `docs/configuration.md` additions | operators | A complete annotated `sbx-runner.yml` for each scope (instance, org, repo), the environment-variable and flag forms of each key, and a "which keys to change first" list. |
+| D8 | `docs/setup.md` cleanup | operators | Drop the "not yet tested" notes as V1 to V4 pass, fold the permissions section into a script or command, keep the checklist. Add the success output after each step. |
+| D9 | `docs/tools.md` examples | operators | Adding a tool from a URL, from winget and from xget, a profile for a heavier label, and the failure when a hash does not match. |
+| D10 | `docs/FAQ.md` | everyone | Why one job at a time; why not Docker; why SYSTEM in the guest; how it differs from a normal runner; can it run on Windows Server (no); how much RAM and disk. |
+
+Order: D1 and D2 first (they need only V1), then D3 and D4 (after V2), D5 and D6 (after V2 and C1), and D7 to D10 as the
+related behaviour is confirmed. The `sbx-runner help` text and the README command list are updated in the same change as
+any command they mention.
+
+### 16.5 Metrics exporter (C9, built 2026-12-20)
+
+`internal/metrics` holds a `Collector` that is a `supervisor.Observer` (fanned out with `supervisor.Observers` next to the
+health recorder) and serves `GET /metrics` in the Prometheus text format, using `prometheus/client_golang` with a private
+registry. It is served on `metrics.listen`, a separate loopback address from `health.listen` (decided with the owner):
+off by default, no authentication, must differ from `health.listen`, bound before the first cycle so a taken port stops
+`run`. Metrics and meanings are in [configuration.md](configuration.md#metrics). Durations come from the time between
+state changes, so no supervisor change was needed and `bootstrap_seconds` comes from the guest's `status.json`: `provision.Report` carries it
+and `supervisor.CycleResult.BootstrapSeconds` hands it to the observer. `jobs_handled_total` counts cycles where a job was
+picked up (a cycle is not a job). Every series carries `runner` and `runner_labels` constant labels. Unit-tested, and tested through `run` with fakes; **not yet scraped by a real Prometheus**.
+
+### 16.6 Orphaned Forgejo runners (C2, built 2026-12-20)
+
+Forgejo deletes an ephemeral runner only after it has run a job, so a runner whose supervisor crashed before teardown
+stays. `forgejo.Client.List` pages through `GET <scope>/actions/runners` (the runners the scope owns, not those it merely
+sees) and `Orphans` keeps those that are **ephemeral, named `forgejo.name` and described `sbx-runner ephemeral runner`**
+(`forgejo.RunnerDescription`, which `Register` sets). The name alone is not enough because it is not unique in Forgejo.
+`supervisor.CleanupRunners` deletes them, continuing past a failed delete and joining the errors.
+
+- `cleanup` runs it after the host cleanup, as the account that holds the token. `--dry-run` lists, `--skip-forgejo`
+  skips it. With no token, no `forgejo.instance` or an invalid scope it says "Forgejo runners not checked" and does not
+  fail; a listing or delete error does fail.
+- `run` does the same at startup (not with `--no-cleanup`). It holds the host-wide lock, so no live supervisor on this host
+  can own a runner of that name. A failure is a warning: the cycle loop still starts.
+- **Assumption to keep true:** every host at one scope has its own `forgejo.name`. Two hosts with the same name delete each
+  other's live runners. `doctor` does not check this. An `active` runner is deleted like any other.
+- Tested with a fake Forgejo (paging, filtering, the CLI and `run`); **not yet run against a real Forgejo** (the list
+  response shape was read from the Forgejo swagger, not observed).
+
+### 16.7 Restricted network policy (built)
+
+Decision (owner, 2026-12-20): with `restricted` the guest may reach the Forgejo
+instance and a configurable list (`sandbox.allow_hosts`: names, IPs or CIDRs),
+and private ranges are blocked.
+
+How it works (`Set-NetworkPolicy` in `bootstrap.ps1`, driven by `network` in
+`plan.json`, which `provision.networkPlan` derives from the config; the Forgejo
+host is always added and entries are de-duplicated):
+
+1. Resolve every allow-list name. A failure throws before the firewall is touched.
+2. Add outbound allow rules in the group `sbx-network`: public IPv4 as explicit
+   ranges (the complement of 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12,
+   192.168/16, multicast and reserved), IPv6 `2000::/3`, DNS (UDP and TCP 53) to the
+   guest's resolvers, and the resolved allow list.
+3. Disable the image's `Container: allow outbound` rule and set the default
+   outbound action to Block on all profiles.
+4. Fail closed: throw if any other unowned outbound allow rule is still fully
+   wide, or if any profile did not take the block default.
+
+Findings from the real sandbox (also in [wsb-findings.md](wsb-findings.md)):
+
+- Without step 3 the default block has no effect. The sandbox image has an
+  interface-scoped, enabled `Container: allow outbound` rule that allows
+  everything. A first test seemed to show private hosts blocked only because
+  they were unreachable even without a policy; the integration test now runs a
+  `nat` baseline first for that reason.
+- Asking for each rule's filters one at a time took about 35 s; reading each
+  filter type in bulk and joining on the rule name takes about 0.5 s. The policy
+  adds about 5-6 s to bootstrap.
+- The guest's DNS server is the NAT gateway (the host), a private address, so
+  DNS is allowed explicitly and only on port 53.
+
+Limits and assumptions, not yet resolved:
+
+- Defence in depth only: a job runs as an administrator and can remove the rules.
+- Names are resolved once per cycle; a private destination whose address changes
+  during a job is not followed.
+- All ports are open to allowed addresses. Inbound rules (including the image's
+  `Container: allow inbound`) are not changed.
+- Not yet run under the dedicated service account, or on more than one host.
+- `doctor` does not check the policy. The opt-in `TestSandboxNetworkPolicy`
+  (see wsb-findings.md, Reproduce) does, in a real sandbox.

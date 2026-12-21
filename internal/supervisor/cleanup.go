@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/camalot/forgejo-sbx-runner/internal/forgejo"
 	"github.com/camalot/forgejo-sbx-runner/internal/provision"
 	"github.com/camalot/forgejo-sbx-runner/internal/sandbox"
 )
@@ -62,4 +63,36 @@ func Cleanup(ctx context.Context, drv CleanupDriver, runsDir string, dryRun bool
 		return res, err
 	}
 	return res, nil
+}
+
+// RunnerCleaner is what CleanupRunners needs from Forgejo.
+type RunnerCleaner interface {
+	// Orphans lists the runners this configuration created and never removed.
+	Orphans(ctx context.Context) ([]forgejo.RunnerInfo, error)
+	Delete(ctx context.Context, r forgejo.Runner) error
+}
+
+// CleanupRunners deletes the runners a crashed supervisor left in Forgejo.
+// Forgejo removes an ephemeral runner only after it has run a job, so a runner
+// that never got one stays until someone deletes it. With dryRun it only lists
+// them. It returns the runners it found (all of them with dryRun, otherwise
+// those it deleted) and joins the errors of any it could not delete.
+func CleanupRunners(ctx context.Context, rc RunnerCleaner, dryRun bool) ([]forgejo.RunnerInfo, error) {
+	found, err := rc.Orphans(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if dryRun {
+		return found, nil
+	}
+	var done []forgejo.RunnerInfo
+	var errs []error
+	for _, r := range found {
+		if err := rc.Delete(ctx, forgejo.Runner{ID: r.ID, UUID: r.UUID}); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		done = append(done, r)
+	}
+	return done, errors.Join(errs...)
 }

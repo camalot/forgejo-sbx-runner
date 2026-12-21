@@ -24,6 +24,8 @@ type fakeForgejo struct {
 	deleteOK  bool
 	requests  []string
 	declared  []string // Content-Type of each Declare call
+	listBody  string   // body of GET .../actions/runners; default []
+	listCode  int      // status of that GET; default 200
 }
 
 func newFakeForgejo(t *testing.T) *fakeForgejo {
@@ -49,6 +51,17 @@ func newFakeForgejo(t *testing.T) *fakeForgejo {
 		case r.Header.Get("Authorization") != f.validAuth:
 			w.WriteHeader(http.StatusUnauthorized)
 			fmt.Fprint(w, `{"message": "token is invalid"}`)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/actions/runners"):
+			f.mu.Lock()
+			body, code := f.listBody, f.listCode
+			f.mu.Unlock()
+			if code != 0 {
+				w.WriteHeader(code)
+			}
+			if body == "" || r.URL.Query().Get("page") != "1" {
+				body = "[]"
+			}
+			fmt.Fprint(w, body)
 		case r.Method == http.MethodPost:
 			w.WriteHeader(http.StatusCreated)
 			fmt.Fprint(w, `{"id": 5, "uuid": "u-1", "token": "runner-token"}`)

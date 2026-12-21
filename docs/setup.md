@@ -110,6 +110,14 @@ New-LocalUser -Name sbx-runner -Password $password -PasswordNeverExpires -Descri
 
 Keep the password somewhere safe. The Scheduled Task will store it (step 10).
 
+A new standard user does **not** hold the logon right the launcher needs: on a
+default Windows 11 install "Log on as a batch job" goes only to Administrators,
+Backup Operators, Performance Log Users and IIS_IUSRS (seen in the output of
+`secedit /export /cfg x.inf /areas USER_RIGHTS` on two hosts). Grant it before step 10 or
+`register` prints a `[WARN] logon-right` line: run `secpol.msc`, then Local Policies,
+User Rights Assignment, **Log on as a batch job** (Scheduled Task) or **Log on as a service**
+(service), Add User or Group, `sbx-runner`. A Group Policy can override a local change.
+
 The rights `wsb.exe` needs to run for a non-interactive account are not yet
 verified (the design's spike 2). Check that the account can use `wsb` in step 6.
 
@@ -209,8 +217,9 @@ Review the file before continuing. Check these values:
 - `forgejo.instance`: the base URL of your Forgejo, with `https://`.
 - `forgejo.labels`: the labels workflows use in `runs-on`. The sandbox serves
   only these labels. Jobs that need a GPU stay on a different runner.
-- `sandbox.network`: `nat`. `restricted` is refused until the guest firewall
-  policy exists.
+- `sandbox.network`: `nat` lets the sandbox reach your LAN. `restricted` blocks
+  private addresses except the Forgejo instance and `sandbox.allow_hosts`
+  (see [Restricted network](configuration.md#restricted-network)).
 - `sandbox.memory_in_mb`: optional. Leave it unset to use the platform default.
   Set it if jobs need more memory than that default.
 - `timeouts.job`, `timeouts.max_idle`, `timeouts.boot`: the defaults are 3
@@ -352,7 +361,17 @@ At startup `run` stops any sandbox left over from a crash and deletes leftover
 run directories. Windows Sandbox allows one instance per host, so this includes a
 sandbox someone started by hand. Pass `--no-cleanup` to make `run` refuse
 instead. Run `sbx-runner cleanup` (add `--dry-run` to preview) to do the same
-without starting the loop; do not run it while `run` is active.
+without starting the loop; do not run it while `run` is active. Both also delete runners a crash left in Forgejo (ephemeral,
+named `forgejo.name`, created by sbx-runner), so give every host its own `forgejo.name`. `cleanup` needs the stored token, so run
+it as `sbx-runner`; `--skip-forgejo` cleans only the host.
+
+```powershell
+sbx-runner cleanup --dry-run
+# Would remove sandbox 3f2c...
+# Would delete Forgejo runner 11 (u-11, offline, created as "windows-sbx")
+```
+
+(Sample output; the Forgejo part has not been run against a real Forgejo.)
 
 Only one `run` is allowed per host. A second one logs that another is already active and
 exits with code 0, so it never kills the first one's sandbox.
@@ -379,7 +398,8 @@ Windows, which stores it. sbx-runner does not keep it. The task:
 
 The service starts automatically (delayed), is restarted the same way, and needs the
 account to hold the "Log on as a service" right (`secpol.msc`, Local Policies, User Rights
-Assignment). sbx-runner does not grant or check that right. `--highest-privileges`
+Assignment). sbx-runner does not grant that right. `register` and `start` check for it and print a warning, never a
+failure, if they cannot find it (only local group membership is resolved, so a grant through a domain group is not seen). `--highest-privileges`
 (task only) runs the task elevated; leave it off, because `wsb` has been seen to fail when elevated.
 
 `register` and `start` need an elevated prompt, and `wsb` has been seen to fail from one (`wsb list` returned
@@ -478,7 +498,7 @@ administrator in the guest.
 | `forgejo.scope is required` | the configuration file has no scope | set `forgejo.scope` (step 7) |
 | `Forgejo ... is too old` | Forgejo is older than version 15 | upgrade Forgejo to 15 or newer |
 | `verify the API token` (401 or 403) | the token lacks permission at this scope | create a token with the needed permissions (step 5) |
-| `left behind` | the test runner was created but not deleted | delete the runner id shown in the message (step 9) |
+| `left behind` | the test runner was created but not deleted | `sbx-runner cleanup` deletes it, or delete the runner id shown in the message (step 9) |
 | `not in the tool cache` | the cache was deleted or changed while `run` was going | restart `run`, which refills it, or run `tools sync` (step 8) |
 | `winget is not installed` | a winget tool needs `tools sync` or `tools update` on this host | install App Installer from the Microsoft Store, or use a `source:` URL for that tool |
 | `install xget ...` fails | no route to GitHub, or the download does not match the pinned hash | fix network access, or set `SBX_RUNNER_XGET` to an xget you trust |
@@ -487,9 +507,13 @@ administrator in the guest.
 | `CO_E_APPSINGLEUSE` (exit 246) | another sandbox is running | run `sbx-runner cleanup` (or `wsb list --raw` and `wsb stop --id <id>`) |
 | `this needs an elevated prompt` | `schedule` or `service` was run without elevation | start the terminal with "Run as administrator" |
 | `0x8007052E` or `0x80070569` in `schedule status`, or `service start` fails with a logon error | wrong password, or the account lacks the "Log on as a batch job" / "Log on as a service" right | grant the right in `secpol.msc`, or unregister and register again with the right password |
+| `[WARN] logon-right` in the `register` or `start` output | the account was not found to hold "Log on as a batch job" (task) or "Log on as a service" (service), or is denied it, or the policy could not be read without an elevated prompt | grant it in `secpol.msc` > Local Policies > User Rights Assignment, or ignore it if the Group Policy grants it through a domain group and the task starts |
+| `[WARN] api-token-file` or `tool-cache-files` in the `register` or `start` output | you are in an administrator shell, which cannot decrypt another account's token or check its tool cache | run `sbx-runner doctor` as the service account |
 | `another sbx-runner run is already active` | a second `run` was started while one is running | expected; `health` and `schedule status` show the first one |
 | `listen for health checks on ...` | `health.listen` is already in use | choose another port |
-| `restricted is not implemented` | `sandbox.network: restricted` is set | set `sandbox.network: nat` |
+| `bootstrap failed: network policy: could not resolve '<name>'` in the run output | a name in `sandbox.allow_hosts` (or the Forgejo host) does not resolve inside the sandbox | fix the name, use its IP address, or remove it |
+| `network policy: rule '<name>' still allows all outbound traffic` | the sandbox image has an outbound allow-all rule the policy does not know to disable | report it; the cycle fails rather than run unrestricted |
+| jobs cannot reach an internal package server with `network: restricted` | its private address is not allowed | add it to `sandbox.allow_hosts` |
 
 ## Checklist
 

@@ -82,6 +82,9 @@ type CycleResult struct {
 	ExitCode    int   // guest exit code; meaningful when Outcome is OutcomeJob
 	Err         error // why the cycle failed; set for OutcomeFailed
 	TeardownErr error // problems cleaning up; the host may be left unclean
+	// BootstrapSeconds is how long the guest's bootstrap took, as the guest
+	// reported it; nil when it did not.
+	BootstrapSeconds *float64
 }
 
 // NeedsBackoff reports whether the next cycle should wait. Failures before a
@@ -188,6 +191,8 @@ type cycleState struct {
 	prepared bool
 	run      provision.Run
 	handle   sandbox.Handle
+	// bootstrapSeconds is read from the guest's report during teardown.
+	bootstrapSeconds *float64
 }
 
 // Cycle runs one full cycle. Teardown always runs, with a fresh context so it
@@ -207,6 +212,7 @@ func (s *Supervisor) Cycle(ctx context.Context) CycleResult {
 	res := s.execute(ctx, runner, &st)
 	s.state(StateTearingDown)
 	res.TeardownErr = s.teardown(ctx, runner, &st)
+	res.BootstrapSeconds = st.bootstrapSeconds
 
 	attrs := []any{"outcome", res.Outcome.String(), "job_picked_up", res.JobPickedUp, "exit_code", res.ExitCode}
 	if res.Err != nil {
@@ -441,6 +447,7 @@ func (s *Supervisor) teardown(ctx context.Context, runner forgejo.Runner, st *cy
 		if err != nil {
 			errs = append(errs, fmt.Errorf("finish run: %w", err))
 		}
+		st.bootstrapSeconds = report.BootstrapSeconds
 		if report.Summary != "" {
 			s.log.Info("guest report", "runner", runner.UUID, "summary", report.Summary)
 		}
@@ -469,3 +476,25 @@ func (b *backoff) next() time.Duration {
 }
 
 func (b *backoff) reset() { b.cur = 0 }
+
+// Observers fans one stream of events out to several observers, in order. Nil
+// entries are skipped.
+type Observers []Observer
+
+// StateChanged implements Observer.
+func (o Observers) StateChanged(st State) {
+	for _, ob := range o {
+		if ob != nil {
+			ob.StateChanged(st)
+		}
+	}
+}
+
+// CycleFinished implements Observer.
+func (o Observers) CycleFinished(res CycleResult) {
+	for _, ob := range o {
+		if ob != nil {
+			ob.CycleFinished(res)
+		}
+	}
+}

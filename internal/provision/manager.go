@@ -68,11 +68,6 @@ func NewManager(cfg config.Config, opts ...Option) (*Manager, error) {
 	if err := cfg.ValidateForRun(); err != nil {
 		return nil, err
 	}
-	if cfg.Sandbox.Network == "restricted" {
-		// The guest firewall policy of DESIGN §7 is not built yet. Refusing is
-		// safer than silently running with full network access.
-		return nil, errors.New(`sandbox.network "restricted" is not implemented yet; use "nat"`)
-	}
 	for _, l := range cfg.Forgejo.Labels {
 		if strings.Contains(l, ":") {
 			return nil, fmt.Errorf("forgejo.labels: %q must be a plain label name; sbx-runner adds the :host suffix", l)
@@ -125,7 +120,7 @@ func (m *Manager) Prepare(_ context.Context, runner forgejo.Runner) (run Run, er
 	if err != nil {
 		return Run{}, err
 	}
-	plan, err := renderPlan(tools)
+	plan, err := renderPlan(tools, networkPlan(m.cfg))
 	if err != nil {
 		return Run{}, err
 	}
@@ -224,7 +219,8 @@ func (m *Manager) Finish(_ context.Context, run Run) (Report, error) {
 	if !m.underRunsDir(run.Dir) {
 		return Report{}, fmt.Errorf("refusing to remove %q: not inside the runs directory", run.Dir)
 	}
-	report := Report{Summary: m.summarize(filepath.Join(run.Dir, "out"))}
+	summary, bootstrap := m.summarize(filepath.Join(run.Dir, "out"))
+	report := Report{Summary: summary, BootstrapSeconds: bootstrap}
 	if err := removeAll(run.Dir); err != nil {
 		return report, fmt.Errorf("remove run directory: %w", err)
 	}
@@ -236,8 +232,9 @@ func (m *Manager) underRunsDir(dir string) bool {
 	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
-func (m *Manager) summarize(outDir string) string {
+func (m *Manager) summarize(outDir string) (string, *float64) {
 	var parts []string
+	var bootstrap *float64
 
 	if data, err := readRegular(filepath.Join(outDir, "status.json")); err != nil {
 		parts = append(parts, "no status.json from the guest (bootstrap did not finish)")
@@ -246,6 +243,9 @@ func (m *Manager) summarize(outDir string) string {
 		if err := json.Unmarshal(bytes.TrimPrefix(data, utf8BOM), &st); err != nil {
 			parts = append(parts, "status.json is not valid JSON")
 		} else {
+			if st.BootstrapSeconds != nil && *st.BootstrapSeconds >= 0 {
+				bootstrap = st.BootstrapSeconds
+			}
 			s := fmt.Sprintf("job_started=%t", st.JobStarted)
 			if st.ExitCode != nil {
 				s += fmt.Sprintf(" exit_code=%d", *st.ExitCode)
@@ -270,7 +270,7 @@ func (m *Manager) summarize(outDir string) string {
 			}
 		}
 	}
-	return strings.Join(parts, "\n")
+	return strings.Join(parts, "\n"), bootstrap
 }
 
 // readRegular reads the end of a regular file, refusing symlinks and

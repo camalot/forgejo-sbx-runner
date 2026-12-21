@@ -535,3 +535,17 @@ func TestObserverSeesStoppedAfterAPreflightFailure(t *testing.T) {
 		t.Errorf("states = %v", rec.states)
 	}
 }
+
+func TestCycleResultCarriesTheGuestsBootstrapSeconds(t *testing.T) {
+	secs := 28.4
+	f := &fakes{finish: func() (provision.Report, error) { return provision.Report{BootstrapSeconds: &secs}, nil }}
+	res := newTestSupervisor(f).Cycle(context.Background())
+	if res.BootstrapSeconds == nil || *res.BootstrapSeconds != secs {
+		t.Errorf("BootstrapSeconds = %v, want %v", res.BootstrapSeconds, secs)
+	}
+
+	res = newTestSupervisor(&fakes{}).Cycle(context.Background())
+	if res.BootstrapSeconds != nil {
+		t.Errorf("BootstrapSeconds = %v, want nil when the guest reported none", *res.BootstrapSeconds)
+	}
+}

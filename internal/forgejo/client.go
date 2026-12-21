@@ -155,7 +155,7 @@ func MajorVersion(v string) (int, error) {
 func (c *Client) Register(ctx context.Context) (Runner, error) {
 	body := map[string]any{
 		"name":        c.name,
-		"description": "sbx-runner ephemeral runner",
+		"description": RunnerDescription,
 		"ephemeral":   true,
 	}
 	var out struct {
@@ -248,6 +248,62 @@ func (c *Client) Delete(ctx context.Context, r Runner) error {
 		return fmt.Errorf("delete runner %d: %w", r.ID, err)
 	}
 	return nil
+}
+
+// RunnerDescription is the description every runner created here carries. With
+// the name and the ephemeral flag it is how Orphans recognises our own runners.
+const RunnerDescription = "sbx-runner ephemeral runner"
+
+// RunnerInfo is a runner as Forgejo lists it.
+type RunnerInfo struct {
+	ID          int64    `json:"id"`
+	UUID        string   `json:"uuid"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Ephemeral   bool     `json:"ephemeral"`
+	Status      string   `json:"status"` // offline, idle or active
+	Labels      []string `json:"labels"`
+}
+
+const (
+	listPageSize = 50
+	listMaxPages = 200 // 10,000 runners; a stop against a server that never ends a list
+)
+
+// List returns the runners at the configured scope that the scope itself owns
+// (not those it merely sees). It follows the pages.
+func (c *Client) List(ctx context.Context) ([]RunnerInfo, error) {
+	var all []RunnerInfo
+	for page := 1; page <= listMaxPages; page++ {
+		var batch []RunnerInfo
+		path := fmt.Sprintf("%s?page=%d&limit=%d", c.runners, page, listPageSize)
+		if err := c.do(ctx, http.MethodGet, path, nil, true, &batch); err != nil {
+			return nil, fmt.Errorf("list runners: %w", err)
+		}
+		all = append(all, batch...)
+		if len(batch) < listPageSize {
+			return all, nil
+		}
+	}
+	return nil, fmt.Errorf("list runners: more than %d runners", listPageSize*listMaxPages)
+}
+
+// Orphans returns the runners this configuration created and never removed:
+// ephemeral, named forgejo.name and described by RunnerDescription. Run it only
+// when no supervisor using this name is active, or it lists that one's live
+// runner too. Two hosts must not share a name at one scope.
+func (c *Client) Orphans(ctx context.Context) ([]RunnerInfo, error) {
+	all, err := c.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []RunnerInfo
+	for _, r := range all {
+		if r.Ephemeral && r.Name == c.name && r.Description == RunnerDescription {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 // VerifyAccess checks that the token can register and delete runners at the

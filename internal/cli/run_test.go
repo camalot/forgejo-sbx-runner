@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -328,5 +329,134 @@ func readyHost(t *testing.T, dataDir, token string) {
 	storeToken(t, dataDir, token)
 	if err := os.WriteFile(filepath.Join(dataDir, "tools.yml"), []byte(manifestFor("t", "1")), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+const orphanList = `[
+ {"id": 11, "uuid": "u-11", "name": "windows-sbx", "description": "sbx-runner ephemeral runner", "ephemeral": true, "status": "offline"},
+ {"id": 12, "uuid": "u-12", "name": "windows-sbx", "description": "sbx-runner ephemeral runner", "ephemeral": true, "status": "idle"},
+ {"id": 13, "uuid": "u-13", "name": "gpu-runner", "description": "hand made", "ephemeral": false, "status": "idle"}
+]`
+
+func TestCleanupDeletesOrphanedForgejoRunners(t *testing.T) {
+	f := newFakeForgejo(t)
+	f.listBody = orphanList
+	cfg, data := writeConfig(t, f.URL)
+	storeToken(t, data, "good-token")
+
+	out, err := execute(t, context.Background(), testApp(&fakeDriver{}), "--config", cfg, "cleanup", "--dry-run")
+	if err != nil {
+		t.Fatalf("dry run: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Would delete Forgejo runner 11") || !strings.Contains(out, "Would delete Forgejo runner 12") || strings.Contains(out, "runner 13") {
+		t.Errorf("dry run output:\n%s", out)
+	}
+	if strings.Contains(strings.Join(f.requests, ","), "DELETE") {
+		t.Errorf("dry run deleted something: %v", f.requests)
+	}
+
+	out, err = execute(t, context.Background(), testApp(&fakeDriver{}), "--config", cfg, "cleanup")
+	if err != nil {
+		t.Fatalf("cleanup: %v\n%s", err, out)
+	}
+	reqs := strings.Join(f.requests, ",")
+	if !strings.Contains(out, "Deleted Forgejo runner 11") || !strings.Contains(reqs, "DELETE /api/v1/admin/actions/runners/11") ||
+		!strings.Contains(reqs, "DELETE /api/v1/admin/actions/runners/12") || strings.Contains(reqs, "runners/13") {
+		t.Errorf("output:\n%s\nrequests: %v", out, f.requests)
+	}
+	if strings.Contains(out, "Nothing to clean up") {
+		t.Errorf("said nothing to clean up after deleting runners:\n%s", out)
+	}
+}
+
+func TestCleanupSkipForgejoLeavesRunnersAlone(t *testing.T) {
+	f := newFakeForgejo(t)
+	f.listBody = orphanList
+	cfg, data := writeConfig(t, f.URL)
+	storeToken(t, data, "good-token")
+
+	out, err := execute(t, context.Background(), testApp(&fakeDriver{}), "--config", cfg, "cleanup", "--skip-forgejo")
+	if err != nil || len(f.requests) != 0 {
+		t.Errorf("err %v, requests %v\n%s", err, f.requests, out)
+	}
+}
+
+func TestCleanupWithoutATokenCleansTheHostAndSaysSo(t *testing.T) {
+	f := newFakeForgejo(t)
+	cfg, _ := writeConfig(t, f.URL)
+	d := &fakeDriver{running: []sandbox.Handle{{ID: "orphan"}}}
+
+	out, err := execute(t, context.Background(), testApp(d), "--config", cfg, "cleanup")
+	if err != nil {
+		t.Fatalf("cleanup: %v\n%s", err, out)
+	}
+	if !d.has("stop orphan") || !strings.Contains(out, "Forgejo runners not checked") || len(f.requests) != 0 {
+		t.Errorf("calls %v, requests %v\n%s", d.calls, f.requests, out)
+	}
+}
+
+func TestCleanupFailsWhenForgejoRefusesTheListing(t *testing.T) {
+	f := newFakeForgejo(t)
+	f.listCode = http.StatusForbidden
+	cfg, data := writeConfig(t, f.URL)
+	storeToken(t, data, "good-token")
+
+	_, err := execute(t, context.Background(), testApp(&fakeDriver{}), "--config", cfg, "cleanup")
+	if err == nil {
+		t.Fatal("want an error when Forgejo refuses the listing")
+	}
+}
+
+func TestRunDeletesOrphanedRunnersAtStartup(t *testing.T) {
+	f := newFakeForgejo(t)
+	f.listBody = orphanList
+	cfg, data := writeConfig(t, f.URL)
+	readyHost(t, data, "good-token")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d := &fakeDriver{onExec: cancel}
+	out, err := execute(t, ctx, testApp(d), "--config", cfg, "run")
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, out)
+	}
+	reqs := strings.Join(f.requests, ",")
+	if !strings.Contains(reqs, "DELETE /api/v1/admin/actions/runners/11") || !strings.Contains(reqs, "DELETE /api/v1/admin/actions/runners/12") {
+		t.Errorf("orphans were not deleted: %v", f.requests)
+	}
+	if !d.has("start") {
+		t.Errorf("no cycle ran: %v", d.calls)
+	}
+}
+
+func TestRunNoCleanupLeavesOrphanedRunnersAlone(t *testing.T) {
+	f := newFakeForgejo(t)
+	f.listBody = orphanList
+	cfg, data := writeConfig(t, f.URL)
+	readyHost(t, data, "good-token")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := execute(t, ctx, testApp(&fakeDriver{onExec: cancel}), "--config", cfg, "run", "--no-cleanup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(f.requests, ","), "runners/11") {
+		t.Errorf("--no-cleanup deleted a runner: %v", f.requests)
+	}
+}
+
+func TestRunStillStartsWhenTheOrphanListingFails(t *testing.T) {
+	f := newFakeForgejo(t)
+	f.listCode = http.StatusInternalServerError
+	cfg, data := writeConfig(t, f.URL)
+	readyHost(t, data, "good-token")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d := &fakeDriver{onExec: cancel}
+	out, err := execute(t, ctx, testApp(d), "--config", cfg, "run")
+	if err != nil || !d.has("start") || !strings.Contains(out, "could not remove orphaned Forgejo runners") {
+		t.Errorf("err %v, calls %v\n%s", err, d.calls, out)
 	}
 }

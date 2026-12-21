@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/camalot/forgejo-sbx-runner/internal/forgejo"
 	"github.com/camalot/forgejo-sbx-runner/internal/sandbox"
 )
 
@@ -101,5 +102,58 @@ func TestCleanupReportsListFailure(t *testing.T) {
 	d := &fakeCleanupDriver{fakes: &fakes{}, listErr: errors.New("no wsb")}
 	if _, err := Cleanup(context.Background(), d, t.TempDir(), false); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+type fakeRunnerCleaner struct {
+	orphans    []forgejo.RunnerInfo
+	listErr    error
+	deleted    []int64
+	failDelete map[int64]bool
+}
+
+func (f *fakeRunnerCleaner) Orphans(context.Context) ([]forgejo.RunnerInfo, error) {
+	return f.orphans, f.listErr
+}
+
+func (f *fakeRunnerCleaner) Delete(_ context.Context, r forgejo.Runner) error {
+	if f.failDelete[r.ID] {
+		return errors.New("forbidden")
+	}
+	f.deleted = append(f.deleted, r.ID)
+	return nil
+}
+
+func TestCleanupRunnersDeletesOrphans(t *testing.T) {
+	f := &fakeRunnerCleaner{orphans: []forgejo.RunnerInfo{{ID: 1}, {ID: 2}}}
+	got, err := CleanupRunners(context.Background(), f, false)
+	if err != nil || len(got) != 2 || !reflect.DeepEqual(f.deleted, []int64{1, 2}) {
+		t.Errorf("got %v, deleted %v, err %v", got, f.deleted, err)
+	}
+}
+
+func TestCleanupRunnersDryRunDeletesNothing(t *testing.T) {
+	f := &fakeRunnerCleaner{orphans: []forgejo.RunnerInfo{{ID: 1}}}
+	got, err := CleanupRunners(context.Background(), f, true)
+	if err != nil || len(got) != 1 || len(f.deleted) != 0 {
+		t.Errorf("got %v, deleted %v, err %v", got, f.deleted, err)
+	}
+}
+
+func TestCleanupRunnersKeepsGoingAfterAFailedDelete(t *testing.T) {
+	f := &fakeRunnerCleaner{orphans: []forgejo.RunnerInfo{{ID: 1}, {ID: 2}, {ID: 3}}, failDelete: map[int64]bool{2: true}}
+	got, err := CleanupRunners(context.Background(), f, false)
+	if err == nil {
+		t.Fatal("want the failed delete reported")
+	}
+	if !reflect.DeepEqual(f.deleted, []int64{1, 3}) || len(got) != 2 {
+		t.Errorf("deleted %v, reported %v", f.deleted, got)
+	}
+}
+
+func TestCleanupRunnersReportsAListFailure(t *testing.T) {
+	_, err := CleanupRunners(context.Background(), &fakeRunnerCleaner{listErr: errors.New("down")}, false)
+	if err == nil {
+		t.Fatal("want an error")
 	}
 }

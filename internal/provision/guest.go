@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -114,13 +116,46 @@ type planTool struct {
 	PathAdd []string `json:"path_add,omitempty"`
 }
 
-// bootstrapPlan is what bootstrap.ps1 reads from in\plan.json.
-type bootstrapPlan struct {
-	Tools []planTool `json:"tools"`
+// planNetwork is the guest firewall policy. With Restricted set, bootstrap.ps1
+// blocks outbound traffic to private address ranges (which include the NAT
+// gateway, the host) except the Allow entries, before anything else runs.
+type planNetwork struct {
+	Restricted bool     `json:"restricted"`
+	Allow      []string `json:"allow"`
 }
 
-func renderPlan(tools []Tool) ([]byte, error) {
-	plan := bootstrapPlan{Tools: []planTool{}}
+// bootstrapPlan is what bootstrap.ps1 reads from in\plan.json.
+type bootstrapPlan struct {
+	Network planNetwork `json:"network"`
+	Tools   []planTool  `json:"tools"`
+}
+
+// networkPlan derives the policy from the configuration. The Forgejo instance
+// is always allowed, because the runner cannot work without it and it may well
+// have a private address.
+func networkPlan(cfg config.Config) planNetwork {
+	n := planNetwork{Restricted: cfg.Sandbox.Network == "restricted", Allow: []string{}}
+	if !n.Restricted {
+		return n
+	}
+	seen := map[string]bool{}
+	add := func(h string) {
+		if k := strings.ToLower(h); h != "" && !seen[k] {
+			seen[k] = true
+			n.Allow = append(n.Allow, h)
+		}
+	}
+	if u, err := url.Parse(cfg.Forgejo.Instance); err == nil {
+		add(u.Hostname())
+	}
+	for _, h := range cfg.Sandbox.AllowHosts {
+		add(h)
+	}
+	return n
+}
+
+func renderPlan(tools []Tool, network planNetwork) ([]byte, error) {
+	plan := bootstrapPlan{Network: network, Tools: []planTool{}}
 	for _, t := range tools {
 		plan.Tools = append(plan.Tools, planTool{
 			Name:    t.Name,

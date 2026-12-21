@@ -24,6 +24,7 @@ type Config struct {
 	Tools    ToolsConfig   `mapstructure:"tools"`
 	Log      LogConfig     `mapstructure:"log"`
 	Health   HealthConfig  `mapstructure:"health"`
+	Metrics  MetricsConfig `mapstructure:"metrics"`
 }
 
 // Runner scopes: where on the Forgejo instance ephemeral runners are created.
@@ -71,10 +72,20 @@ type HealthConfig struct {
 	Listen string `mapstructure:"listen"`
 }
 
+// MetricsConfig controls the optional Prometheus exporter.
+type MetricsConfig struct {
+	// Listen is a loopback host:port that serves GET /metrics. Empty disables it.
+	Listen string `mapstructure:"listen"`
+}
+
 // SandboxConfig controls the Windows Sandbox environment.
 type SandboxConfig struct {
 	MemoryInMB int    `mapstructure:"memory_in_mb"`
 	Network    string `mapstructure:"network"`
+	// AllowHosts are extra destinations (host names, IP addresses or CIDR
+	// ranges) the guest may reach when Network is "restricted". The Forgejo
+	// instance is always allowed. Ignored for "nat".
+	AllowHosts []string `mapstructure:"allow_hosts"`
 }
 
 // TimeoutConfig bounds sandbox and job lifetimes.
@@ -123,10 +134,12 @@ func Decode(v *viper.Viper) (Config, error) {
 	v.SetDefault("tools.profiles", defaults.Tools.Profiles)
 	v.SetDefault("sandbox.memory_in_mb", defaults.Sandbox.MemoryInMB)
 	v.SetDefault("sandbox.network", defaults.Sandbox.Network)
+	v.SetDefault("sandbox.allow_hosts", defaults.Sandbox.AllowHosts)
 	v.SetDefault("log.file", defaults.Log.File)
 	v.SetDefault("log.max_size_mb", defaults.Log.MaxSizeMB)
 	v.SetDefault("log.max_files", defaults.Log.MaxFiles)
 	v.SetDefault("health.listen", defaults.Health.Listen)
+	v.SetDefault("metrics.listen", defaults.Metrics.Listen)
 	v.SetDefault("timeouts.boot", defaults.Timeouts.Boot)
 	v.SetDefault("timeouts.max_idle", defaults.Timeouts.MaxIdle)
 	v.SetDefault("timeouts.job", defaults.Timeouts.Job)
@@ -180,14 +193,25 @@ func (c Config) Validate() error {
 	if c.Sandbox.Network != "nat" && c.Sandbox.Network != "restricted" {
 		return fmt.Errorf("sandbox.network must be nat or restricted")
 	}
+	for i, h := range c.Sandbox.AllowHosts {
+		if err := validateAllowHost(h); err != nil {
+			return fmt.Errorf("sandbox.allow_hosts[%d]: %w", i, err)
+		}
+	}
 	if c.Log.MaxSizeMB <= 0 {
 		return fmt.Errorf("log.max_size_mb must be positive")
 	}
 	if c.Log.MaxFiles <= 0 {
 		return fmt.Errorf("log.max_files must be positive")
 	}
-	if err := validateListen(c.Health.Listen); err != nil {
+	if err := validateListen("health.listen", c.Health.Listen); err != nil {
 		return err
+	}
+	if err := validateListen("metrics.listen", c.Metrics.Listen); err != nil {
+		return err
+	}
+	if c.Metrics.Listen != "" && c.Metrics.Listen == c.Health.Listen {
+		return fmt.Errorf("metrics.listen and health.listen must be different addresses")
 	}
 	if c.Timeouts.Boot <= 0 {
 		return fmt.Errorf("timeouts.boot must be positive")
@@ -201,24 +225,53 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// validateListen checks health.listen. The endpoint has no authentication, so
+// validateListen checks a listen address named key. The endpoint has no authentication, so
 // it is only allowed on a loopback address.
-func validateListen(addr string) error {
+func validateListen(key, addr string) error {
 	if addr == "" {
 		return nil
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("health.listen must be host:port, for example 127.0.0.1:8099: %w", err)
+		return fmt.Errorf("%s must be host:port, for example 127.0.0.1:8099: %w", key, err)
 	}
 	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
-		return fmt.Errorf("health.listen port %q must be a number from 1 to 65535", port)
+		return fmt.Errorf("%s port %q must be a number from 1 to 65535", key, port)
 	}
 	if host == "localhost" {
 		return nil
 	}
 	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("health.listen host %q must be localhost or a loopback address: the endpoint has no authentication", host)
+		return fmt.Errorf("%s host %q must be localhost or a loopback address: the endpoint has no authentication", key, host)
+	}
+	return nil
+}
+
+// validateAllowHost accepts a host name, an IP address or a CIDR range: the
+// forms the guest firewall policy can allow. A URL, port, wildcard or list in
+// one entry is refused so a typo cannot silently allow the wrong thing.
+func validateAllowHost(h string) error {
+	if h != strings.TrimSpace(h) || h == "" {
+		return fmt.Errorf("%q must not be empty or have surrounding spaces", h)
+	}
+	if _, _, err := net.ParseCIDR(h); err == nil {
+		return nil
+	}
+	if net.ParseIP(h) != nil {
+		return nil
+	}
+	if len(h) > 253 {
+		return fmt.Errorf("%q is too long for a host name", h)
+	}
+	for _, label := range strings.Split(strings.TrimSuffix(h, "."), ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("%q is not a host name, IP address or CIDR range (no URLs, ports or wildcards)", h)
+		}
+		for _, r := range label {
+			if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' {
+				return fmt.Errorf("%q is not a host name, IP address or CIDR range (no URLs, ports or wildcards)", h)
+			}
+		}
 	}
 	return nil
 }

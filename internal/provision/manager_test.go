@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -192,6 +193,76 @@ func TestPrepareRendersPlanForSelectedProfiles(t *testing.T) {
 	}
 }
 
+func readPlan(t *testing.T, env *testEnv) bootstrapPlan {
+	t.Helper()
+	run, err := env.mgr.Prepare(context.Background(), testRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(run.Dir, "in", "plan.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p bootstrapPlan
+	if err := json.Unmarshal(data, &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestPlanLeavesTheNetworkAloneByDefault(t *testing.T) {
+	p := readPlan(t, newEnv(t, func(c *config.Config) { c.Sandbox.AllowHosts = []string{"ignored.example"} }))
+	if p.Network.Restricted || len(p.Network.Allow) != 0 {
+		t.Errorf("nat network plan = %+v, want unrestricted with no allow list", p.Network)
+	}
+}
+
+func TestPlanRestrictedAlwaysAllowsTheForgejoInstance(t *testing.T) {
+	p := readPlan(t, newEnv(t, func(c *config.Config) {
+		c.Sandbox.Network = "restricted"
+		c.Forgejo.Instance = "https://Git.Example.com:3000/forgejo"
+	}))
+	if !p.Network.Restricted || !reflect.DeepEqual(p.Network.Allow, []string{"Git.Example.com"}) {
+		t.Errorf("plan network = %+v, want Forgejo host only (no scheme, port or path)", p.Network)
+	}
+}
+
+func TestPlanRestrictedAddsConfiguredHostsWithoutDuplicates(t *testing.T) {
+	p := readPlan(t, newEnv(t, func(c *config.Config) {
+		c.Sandbox.Network = "restricted"
+		c.Forgejo.Instance = "http://10.1.2.3:3000"
+		c.Sandbox.AllowHosts = []string{"packages.example", "10.1.2.3", "PACKAGES.example", "10.20.0.0/24"}
+	}))
+	want := []string{"10.1.2.3", "packages.example", "10.20.0.0/24"}
+	if !reflect.DeepEqual(p.Network.Allow, want) {
+		t.Errorf("allow = %v, want %v", p.Network.Allow, want)
+	}
+}
+
+func TestPlanRestrictedHandlesAnIPv6Instance(t *testing.T) {
+	p := readPlan(t, newEnv(t, func(c *config.Config) {
+		c.Sandbox.Network = "restricted"
+		c.Forgejo.Instance = "https://[fd00::5]:3000"
+	}))
+	if !reflect.DeepEqual(p.Network.Allow, []string{"fd00::5"}) {
+		t.Errorf("allow = %v, want the bare IPv6 address", p.Network.Allow)
+	}
+}
+
+func TestBootstrapAppliesTheNetworkPolicyBeforeTools(t *testing.T) {
+	script := string(bootstrapScript)
+	policy := strings.Index(script, "Set-NetworkPolicy $plan.network")
+	tools := strings.Index(script, "foreach ($tool in @($plan.tools))")
+	if policy < 0 || tools < 0 || policy > tools {
+		t.Errorf("the network policy must be applied before tools install (policy at %d, tools at %d)", policy, tools)
+	}
+	for _, want := range []string{"Container:*", "DefaultOutboundAction Block", "still allows all outbound traffic"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("bootstrap.ps1 no longer contains %q", want)
+		}
+	}
+}
+
 func TestPrepareSandboxConfigMapsFoldersAndIsRestrictive(t *testing.T) {
 	env := newEnv(t, func(c *config.Config) { c.Sandbox.MemoryInMB = 6144 })
 	run, err := env.mgr.Prepare(context.Background(), testRunner)
@@ -325,10 +396,9 @@ func TestNewManagerRejectsUnsupportedConfig(t *testing.T) {
 	good.Forgejo.Scope = config.ScopeInstance
 
 	tests := map[string]func(*config.Config){
-		"restricted network": func(c *config.Config) { c.Sandbox.Network = "restricted" },
-		"label with suffix":  func(c *config.Config) { c.Forgejo.Labels = []string{"windows-latest:host"} },
-		"no instance":        func(c *config.Config) { c.Forgejo.Instance = "" },
-		"no scope":           func(c *config.Config) { c.Forgejo.Scope = "" },
+		"label with suffix": func(c *config.Config) { c.Forgejo.Labels = []string{"windows-latest:host"} },
+		"no instance":       func(c *config.Config) { c.Forgejo.Instance = "" },
+		"no scope":          func(c *config.Config) { c.Forgejo.Scope = "" },
 	}
 	for name, mutate := range tests {
 		cfg := good
@@ -382,6 +452,9 @@ func TestFinishSummarizesAndDeletesRunDirectory(t *testing.T) {
 		if !strings.Contains(rep.Summary, want) {
 			t.Errorf("summary missing %q:\n%s", want, rep.Summary)
 		}
+	}
+	if rep.BootstrapSeconds == nil || *rep.BootstrapSeconds != 41.5 {
+		t.Errorf("BootstrapSeconds = %v, want 41.5", rep.BootstrapSeconds)
 	}
 	if _, err := os.Stat(run.Dir); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("run directory still exists: %v", err)

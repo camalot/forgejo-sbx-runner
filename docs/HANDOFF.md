@@ -6,7 +6,7 @@ building and why, and this file says where we are. **Update it at the end of
 every working session and whenever a decision, a blocker or the next step
 changes.** Keep it short; delete what is no longer true instead of appending.
 
-Last updated: 2026-12-18 (restored the missing `instance` package; cross-account behavior remains unverified)
+Last updated: 2026-12-20 (scope trimmed; Prometheus metrics, orphaned-runner cleanup, the restricted network policy and the readiness-gate warnings built)
 
 ## Where we are
 
@@ -25,38 +25,47 @@ Forgejo job inside a real sandbox yet.
 | Runner labels (`Declare`) | Done, unit-tested; verified live that a runner created this way shows its labels and `idle`. |
 | `run` preflight (config, token, tools manifest, token accepted by Forgejo) | Done, tested with fakes (DESIGN.md §15.1). `sbx-runner help` lists the setup steps. |
 | CLI: `schedule`, `service` (`register`, `unregister`, `start`, `stop`, `status`) | Built and tested with fake launchers (`internal/launcher`, `internal/cli/launch.go`; DESIGN.md §15). Read-only paths were run for real (`schedule status`, `service status`, the PowerShell objects the task is built from). **Registering, starting and stopping were never run for real**, nor under the dedicated account. |
-| `health` (health file, `health` command, `/healthz`) | Built and tested: supervisor `Observer` hook, `<data_dir>\health.json`, `sbx-runner health`, loopback `/healthz` (`health.listen`). The **Windows Event Log is not built** (not chosen). |
+| `health` (health file, `health` command, `/healthz`) | Built and tested: supervisor `Observer` hook, `<data_dir>\health.json`, `sbx-runner health`, loopback `/healthz` (`health.listen`). The Windows Event Log is out of scope. |
 | Log file, single instance, graceful stop | `run --log-file` / `log.*` (rotating file), the `Global\sbx-runner-run` lock (second `run` exits 0), and the `Global\sbx-runner-stop` event that `schedule stop` uses. Named-object coordination tested across processes in one account; **not tested across two accounts**. |
-| `restricted` network policy | Not built; `sandbox.network: restricted` is refused at startup. |
-| Hyper-V driver, cache share, metrics | Not started (Phase 3). |
+| `restricted` network policy (C1) | Built (`sandbox.network: restricted`, `sandbox.allow_hosts`; DESIGN.md §16.7). **Verified in a real Windows Sandbox on the dev host** with `TestSandboxNetworkPolicy`: Forgejo, listed hosts and the internet reachable, a LAN host blocked, a `nat` baseline reaching all. Not yet run under the service account or on another host. |
+| Prometheus metrics (`metrics.listen`, `/metrics`; C9) | Built and unit-tested, including through `run`: cycles, jobs handled, bootstrap seconds, state durations, and `runner`/`runner_labels` labels on every series. Not yet scraped by a real Prometheus. |
+| Cache share (C8) | Not started. Hyper-V driver: out of scope. |
+| User documentation | Only maintainer-facing docs exist (`setup.md`, `configuration.md`, `tools.md`, `runner-flow.md`). No workflow author guide, command reference, operations runbook, troubleshooting, security or FAQ page, and the README has no quick start (D1-D10). |
+| Orphaned Forgejo runner cleanup (C2) | `cleanup` and `run` startup delete our leftover runners; unit-tested with a fake Forgejo, not yet run against a real one. |
+| Release | GoReleaser and the scoop manifest render in `release:dry-run`; a real tagged release has not been published (C11). |
 
 ## Next steps, in order
 
-1. **Run it for real (Phase 0 spikes, still open).** On the target host, as the
-   `sbx-runner` user: `sbx-runner doctor --smoke` (passed on the dev machine),
-   `tools init`, `tools sync`, `register`, `run`, and push a trivial workflow.
-   Watch `out\bootstrap.log` for the tool installs (Git's Inno installer with
-   `/DIR=C:\tools\git`, Node unzipped to `C:\tools\node`, both as SYSTEM). Record results in
-   [wsb-findings.md](wsb-findings.md) and fix DESIGN.md. Open questions this
-   answers: spike 1 (headless as a Scheduled Task), spike 2 (rights and
-   first-run setup), the `file:///C:/sbx/in/token` URL form, boot-to-ready time,
-   and whether the `single task poller successfully fetched one task` log line
-   still matches the pinned runner.
-2. **Try `schedule` and `service` for real** (this is spike 1 for the launchers). From an elevated prompt, with the
-   `sbx-runner` account already set up (setup.md steps 4-9 as that account): `schedule register --user .\sbx-runner`,
-   `schedule start`, `health`, `schedule status`, push a job, then `schedule stop` and check that no sandbox or Forgejo
-   runner is left. Then the same for `service`. Things that may need fixing: whether `wsb` works with no one logged on and
-   which rights it needs (the batch or service logon right; not `--highest-privileges`, see the gotcha on elevation); whether the lock and the stop event
-   are reachable between the administrator and the `sbx-runner` account; whether `Register-ScheduledTask` accepts the account
-   and password as built. Record results in [wsb-findings.md](wsb-findings.md) and DESIGN.md §15.8.
-3. Decide on the gaps `register` leaves (DESIGN.md §15.3, §15.8): a check for the logon right, and checking the token and tool
-   cache for the account when `register` is run from an administrator shell (today those checks run only as the account).
-4. `restricted` network policy in `bootstrap.ps1` (DESIGN.md §7, F7).
-5. Windows Event Log entries, if wanted (the log file and `health` cover the need so far).
-6. Update `.reference/install.ps1`, `config.yml` and `firewall-rules.ps1` for
-   `sbx-runner` (DESIGN.md §11, Phase 2).
+The full scope, with item ids (V, C, D), is DESIGN.md §16. In order:
+
+1. **Verify on a real host (V1-V6).** Nothing below is trustworthy until this is done.
+   - **V1** On the target host, as `sbx-runner`: `doctor --smoke`, `tools init`, `tools sync`, `register`, `run`, and push a
+     workflow with `actions/checkout` and a `shell: bash` step. Confirm the **steps pass**, not just that the sandbox exited 0.
+     Use a distinct label (`windows-sandbox`) so the old runner (id 2, also `windows-latest`) cannot take the job (V6).
+     Watch `out\bootstrap.log`. Also answers: the `file:///C:/sbx/in/token` URL form, and whether the
+     `single task poller successfully fetched one task` line still matches the pinned runner. Time PortableGit in the sandbox (V5).
+   - **V2/V3** `schedule register --user .\sbx-runner`, `start`, `health`, `status`, push a job, `stop`, check nothing is left;
+     reboot with no one logged on. Then `service`. Unknowns: does `wsb` work headless and which rights it needs (batch or
+     service logon right; not `--highest-privileges`, see the elevation gotcha), whether `Register-ScheduledTask` accepts the
+     account and password as built. Record in [wsb-findings.md](wsb-findings.md) and DESIGN.md §15.8.
+   - **V4** The lock and stop event between the administrator and `sbx-runner`.
+2. **Write the user documentation (D1-D10, DESIGN.md §16.4), with examples.** Start with D1 (README quick start) and D2
+   (`docs/workflows.md`, the workflow author guide with worked workflows) as soon as V1 passes; then D3 (command reference),
+   D4 (operations runbook), D5 (troubleshooting), D6 (security), and D7-D10 (configuration examples, setup.md cleanup, tools
+   examples, FAQ). Every example is run on a real host or marked "not yet tested on a real host".
+3. ~~Orphaned Forgejo runners (C2)~~ built; try it against the real Forgejo during V1 (create a runner by hand with the same name and description, or kill `run` mid-cycle, then `cleanup --dry-run`).
+4. ~~`restricted` network policy (C1)~~ built and verified in a real sandbox; repeat `TestSandboxNetworkPolicy` under the service account during V1, and write D6 (security) around it.
+5. ~~Readiness-gate gaps (C3)~~ built as warnings only; the parser matches real elevated `secedit` output from two hosts. Run
+   `schedule register` once under the real account (V3) to see the whole gate.
+6. **Decide on PowerShell 7 in the guest (C5)**, which also settles Q6; per-label profiles (C4) when a second label exists.
+7. **Release (C11):** run a tagged release through GoReleaser and the scoop bucket. D1's install instructions depend on this.
+8. Later or optional: `tools update` double download (C6), cache share and `cleanup --cache` (C8). Decide Q7 (fork PRs) before documenting the runner as safe for any public repo.
 
 ## Decisions made since DESIGN.md v0.3
+
+- Network policy (owner, 2026-12-20): `restricted` allows the Forgejo instance and `sandbox.allow_hosts`, and blocks private ranges; allow-list values are names, IPs or CIDRs and are ignored with `nat`.
+- Out of scope (owner, 2026-12-20; re-add if a use case appears): Windows Event Log (C7), Hyper-V driver (C9, Windows Sandbox
+  works), and updating `.reference/` (C10, reference material only). Added and built: a Prometheus-compatible metrics exporter on its own `metrics.listen` address (C9).
 
 - `run` stops leftover sandboxes and deletes leftover run directories at
   startup (`supervisor.Cleanup`), because Windows Sandbox allows one instance
@@ -93,13 +102,18 @@ Forgejo job inside a real sandbox yet.
 
 ## Known gaps and gotchas
 
+- **`restricted` is defence in depth** (DESIGN.md §16.7): a job is an administrator in the guest and can remove the rules;
+  allow-list names are resolved once per cycle; all ports are open to allowed addresses; inbound is untouched; it adds
+  about 5-6 s per cycle; `doctor` does not check it. The image's `Container: allow outbound` rule is disabled by the policy
+  and a different image could add another wide rule, in which case the cycle fails closed (exit 70) rather than run open.
 - **`wsb` fails from an elevated prompt** (2026-12-16: `wsb list` returned `Cancelled`; fine non-elevated; see
   [wsb-findings.md](wsb-findings.md)). `schedule register`/`start` need elevation, so their gate checks only that
   `wsb.exe` is installed. `--highest-privileges` probably breaks the task; the default (Limited) is the one to try first.
   Confirm the elevation behaviour before relying on it.
-- The readiness gate in `register`/`start` cannot read the token or tool cache from an administrator shell: they are
+- The readiness gate in `register`/`start` cannot decrypt the token or hash the tool cache from an administrator shell: they are
   ACL'd to the account that wrote them. It runs those checks only when the command is run as the target account, and says
-  so otherwise. The logon-right ("batch job" / "service") is not checked at all.
+  so otherwise (it then only checks that the files exist, with warnings). The logon-right ("batch job" / "service") is a
+  warning, not a failure, and only local groups are resolved; the parser was checked against real `secedit` output from two hosts, but the gate itself has not run under the service account.
 - `health` cannot see a supervisor that is stuck inside a call: the file refresh runs on its own goroutine. Every call has
   a timeout, so this should end by itself, but it is untested on a real host.
 - After three failed restarts the task or service stays failed (the restart settings are 3 times, as decided).
@@ -136,9 +150,8 @@ Forgejo job inside a real sandbox yet.
   downloads it again.
 
 - If the supervisor dies between creating a Forgejo runner and deleting it, that
-  runner stays in Forgejo. `cleanup` does not remove it (there is no way to tell
-  which runners are ours except by name); ephemeral runners that never run a job
-  are not deleted by Forgejo.
+  runner stays in Forgejo until `cleanup` or the next `run` startup deletes it (matched by ephemeral, `forgejo.name` and
+  the description; DESIGN.md §16.6). Hosts at one scope must have distinct `forgejo.name` values.
 - `doctor` cannot detect an incomplete first-run setup (F2) without `--smoke`.
 - The `sandbox-feature` doctor check needs elevation and otherwise warns.
 - Tests run on Windows only (DPAPI, `icacls`). Linux CI cross-compiles, lints and

@@ -20,6 +20,9 @@ type Run struct {
 // It is for the supervisor log only.
 type Report struct {
 	Summary string
+	// BootstrapSeconds is how long the guest's bootstrap took, from status.json.
+	// Nil when the guest did not report it (bootstrap did not finish).
+	BootstrapSeconds *float64
 }
 
 // Provisioner builds and disposes of per-cycle run directories.
