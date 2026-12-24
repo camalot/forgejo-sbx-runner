@@ -23,14 +23,14 @@ jobs:
       ver_major_minor_patch: ${{ steps.get.outputs.major_minor_patch }}
       tag: ${{ steps.get.outputs.tag_major_minor_patch }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0 # goreleaser's changelog needs full history
           persist-credentials: false
 
       - name: Determine next version
         id: get
-        uses: camalot/actions/version/get@v1
+        uses: camalot/actions/version/get@v1.9.1
         with:
           default_version: v1.0.0
           fail_on_default: true
@@ -46,16 +46,16 @@ jobs:
     needs:
       - version
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
 
-      - uses: actions/create-github-app-token@v3.4.0
+      - uses: actions/create-github-app-token@v3.5.0
         id: bot-token
         with:
           client-id: ${{ vars.XGET_APP_CLIENT_ID }}
@@ -74,7 +74,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-      - uses: camalot/xget-action@v1
+      - uses: camalot/xget-action@v1.4.2
         with:
           token: ${{ github.token }}
           package: orhun/git-cliff
@@ -111,7 +111,7 @@ jobs:
           GC_TAG: ${{ needs.version.outputs.tag }}
           DRY_RUN: ${{ inputs.dry-run }}
 
-      - uses: anchore/sbom-action/download-syft@v0
+      - uses: anchore/sbom-action/download-syft@v0.24.4
       - uses: sigstore/cosign-installer@v4.1.4
 
       - name: Prepare GoReleaser arguments
@@ -128,7 +128,7 @@ jobs:
         env:
           DRY_RUN: ${{ inputs.dry-run }}
 
-      - uses: goreleaser/goreleaser-action@v7
+      - uses: goreleaser/goreleaser-action@v7.3.0
         with:
           distribution: goreleaser
           version: '~> v2'
@@ -145,7 +145,7 @@ jobs:
 
       - name: Upload packaging manifests
         if: ${{ inputs.dry-run == true }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: packaging-manifests
           path: |
@@ -153,7 +153,7 @@ jobs:
             dist/checksums.txt
           if-no-files-found: error
 
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@v4.2.2
         if: ${{ inputs.dry-run != true }}
         with:
           subject-path: "dist/*.zip,dist/checksums.txt"
