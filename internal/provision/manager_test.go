@@ -585,3 +585,18 @@ func TestFinishToleratesByteOrderMarks(t *testing.T) {
 		t.Errorf("summary = %q", rep.Summary)
 	}
 }
+
+func TestPrepareFailsForAToolWithoutAnArm64Build(t *testing.T) {
+	env := newEnv(t)
+	mgr, err := NewManager(env.cfg, WithPermissions(&fakePerms{}), WithArch(ArchARM64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.Prepare(context.Background(), testRunner)
+	if err == nil || !strings.Contains(err.Error(), "no arm64 build") {
+		t.Fatalf("err = %v, want a missing arm64 build error", err)
+	}
+	if entries, _ := os.ReadDir(env.cfg.RunsDir()); len(entries) != 0 {
+		t.Errorf("a failed Prepare left run directories behind: %v", entries)
+	}
+}

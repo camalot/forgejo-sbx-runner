@@ -131,7 +131,10 @@ func OtherAccountChecks(e Env, user string) []Check {
 			if err != nil {
 				return Warn, fmt.Sprintf("could not read the tools manifest: %v. %s", err, asAccount)
 			}
-			tools := manifest.Select(cfg.Tools.Profiles)
+			tools, err := manifest.SelectFor(provision.HostArch(), cfg.Tools.Profiles)
+			if err != nil {
+				return Warn, err.Error()
+			}
 			if len(tools) == 0 {
 				return Warn, fmt.Sprintf("no tools in profiles %v in %s", cfg.Tools.Profiles, cfg.ToolsManifestPath())
 			}

@@ -17,8 +17,9 @@ import (
 func TestCheckXGet(t *testing.T) {
 	p := &provision.XGetProvider{
 		Dir:    filepath.Join(t.TempDir(), "bin"),
-		Pin:    provision.XGetPin{Version: "1.0", ExeSHA256: strings.Repeat("a", 64)},
+		Pin:    provision.XGetPin{Version: "1.0", Artifacts: map[string]provision.PinArtifact{"amd64": {ExeSHA256: strings.Repeat("a", 64)}}},
 		Getenv: func(string) string { return "" },
+		GOARCH: "amd64",
 	}
 	e := Env{XGet: p}
 	if st, d := e.checkXGet(context.Background()); st != Warn || !strings.Contains(d, "tools sync") {
@@ -30,7 +31,7 @@ func TestCheckXGet(t *testing.T) {
 	}
 	body := []byte("exe")
 	sum := sha256.Sum256(body)
-	p.Pin.ExeSHA256 = hex.EncodeToString(sum[:])
+	p.Pin.Artifacts["amd64"] = provision.PinArtifact{ExeSHA256: hex.EncodeToString(sum[:])}
 	if err := os.WriteFile(filepath.Join(p.Dir, "xget.exe"), body, 0o600); err != nil {
 		t.Fatal(err)
 	}

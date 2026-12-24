@@ -6,7 +6,7 @@ building and why, and this file says where we are. **Update it at the end of
 every working session and whenever a decision, a blocker or the next step
 changes.** Keep it short; delete what is no longer true instead of appending.
 
-Last updated: 2026-12-20 (scope trimmed; Prometheus metrics, orphaned-runner cleanup, the restricted network policy and the readiness-gate warnings built)
+Last updated: 2026-12-24 (config default moved to ~/.config/forgejo/sbx-runner.yml; release workflow git-cliff flag off; scope trimmed; Prometheus metrics, orphaned-runner cleanup, the restricted network policy and the readiness-gate warnings built)
 
 ## Where we are
 
@@ -144,8 +144,13 @@ The full scope, with item ids (V, C, D), is DESIGN.md §16. In order:
 - winget is only detected (`doctor` warns when a selected tool needs it and it
   is missing); sbx-runner does not install it.
 - To move to a newer xget, edit `DefaultXGetPin` in `internal/provision/xget.go`:
-  version, URL, the archive's SHA-256 (from the release's `checksums.txt`) and
-  the SHA-256 of the `xget.exe` inside it. `tools update` does not do this.
+  version, then for each of amd64 and arm64 the URL, the archive's SHA-256 (from
+  the release's `checksums.txt`) and the SHA-256 of the `xget.exe` inside it. `tools update` does not do this.
+- Tools are per-architecture: `tools.yml` entries take an `arm64:` block (and `arch:`); the host's
+  architecture selects (see docs/tools.md). The default arm64 hashes were computed from the published
+  downloads and are not yet tested on a real arm64 host. `wget`, `unzip` and `zip` have no arm64 build in
+  the defaults, so the default profile fails on arm64 until they are removed or given one (open question).
+  `tools update` rewrites only the host architecture's hash and reports the other as stale.
 - `tools update` downloads each new tool once to hash it and `tools sync`
   downloads it again.
 

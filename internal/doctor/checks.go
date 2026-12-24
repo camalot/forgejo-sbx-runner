@@ -299,7 +299,10 @@ func (e *Env) checkTools(context.Context) (Status, string) {
 	if err != nil {
 		return Fail, err.Error()
 	}
-	tools := manifest.Select(cfg.Tools.Profiles)
+	tools, err := manifest.SelectFor(provision.HostArch(), cfg.Tools.Profiles)
+	if err != nil {
+		return Fail, err.Error()
+	}
 	if len(tools) == 0 {
 		return Fail, fmt.Sprintf("no tools in profiles %v in %s", cfg.Tools.Profiles, cfg.ToolsManifestPath())
 	}
@@ -371,7 +374,8 @@ func (e *Env) checkWinget(context.Context) (Status, string) {
 		return Warn, "not checked: the tools manifest could not be read (see the tools check)"
 	}
 	uses := false
-	for _, t := range manifest.Select(cfg.Tools.Profiles) {
+	selected, _ := manifest.SelectFor(provision.HostArch(), cfg.Tools.Profiles) // a missing build is the tools check's to report
+	for _, t := range selected {
 		uses = uses || t.Winget != ""
 	}
 	if !uses {

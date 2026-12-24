@@ -22,7 +22,7 @@ func checkConfigPresent(a *app) error {
 	if a.configFile != "" || a.cfg.Forgejo.Instance != "" {
 		return nil
 	}
-	return fmt.Errorf("no configuration found (looked for ./%[1]s.yml and <user config dir>\\%[1]s\\%[1]s.yml)\n"+
+	return fmt.Errorf("no configuration found (looked for ./%[1]s.yml, ~/.config/forgejo/%[1]s.yml and ~/.config/%[1]s/%[1]s.yml)\n"+
 		"Create one with `%[1]s config init --forgejo.instance https://your-forgejo.example`, then run `%[1]s register`", appName)
 }
 
@@ -109,7 +109,10 @@ func ensureToolCache(ctx context.Context, a *app, log *slog.Logger) error {
 	if err != nil {
 		return manifestError(cfg.ToolsManifestPath(), err)
 	}
-	tools := manifest.Select(cfg.Tools.Profiles)
+	tools, err := manifest.SelectFor(provision.HostArch(), cfg.Tools.Profiles)
+	if err != nil {
+		return manifestError(cfg.ToolsManifestPath(), err)
+	}
 	if len(tools) == 0 {
 		return fmt.Errorf("no tools in profiles %v in %s", cfg.Tools.Profiles, cfg.ToolsManifestPath())
 	}

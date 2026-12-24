@@ -40,7 +40,9 @@ func xgetFixture(t *testing.T, archive []byte, exe string) (*XGetProvider, *int)
 	downloads := 0
 	p := &XGetProvider{
 		Dir: filepath.Join(t.TempDir(), "bin"),
-		Pin: XGetPin{Version: "1.0", URL: "https://example.test/xget.zip", ZipSHA256: sumHex(archive), ExeSHA256: sumHex([]byte(exe))},
+		Pin: XGetPin{Version: "1.0", Artifacts: map[string]PinArtifact{
+			"amd64": {URL: "https://example.test/xget.zip", ZipSHA256: sumHex(archive), ExeSHA256: sumHex([]byte(exe))},
+		}},
 		Fetch: func(_ context.Context, url string, dst io.Writer) error {
 			downloads++
 			if url != "https://example.test/xget.zip" {
@@ -109,7 +111,7 @@ func TestXGetRefusesBadDownloads(t *testing.T) {
 
 	t.Run("archive hash mismatch", func(t *testing.T) {
 		p, _ := xgetFixture(t, good, "binary")
-		p.Pin.ZipSHA256 = sumHex([]byte("something else"))
+		setArtifact(p, func(a *PinArtifact) { a.ZipSHA256 = sumHex([]byte("something else")) })
 		_, err := p.Path(context.Background())
 		if err == nil || !strings.Contains(err.Error(), "archive sha256 mismatch") {
 			t.Fatalf("err = %v", err)
@@ -120,7 +122,7 @@ func TestXGetRefusesBadDownloads(t *testing.T) {
 	})
 	t.Run("executable hash mismatch", func(t *testing.T) {
 		p, _ := xgetFixture(t, good, "binary")
-		p.Pin.ExeSHA256 = sumHex([]byte("other"))
+		setArtifact(p, func(a *PinArtifact) { a.ExeSHA256 = sumHex([]byte("other")) })
 		if _, err := p.Path(context.Background()); err == nil || !strings.Contains(err.Error(), "xget.exe sha256 mismatch") {
 			t.Fatalf("err = %v", err)
 		}
@@ -142,7 +144,7 @@ func TestXGetRefusesBadDownloads(t *testing.T) {
 	})
 	t.Run("unsupported architecture", func(t *testing.T) {
 		p, _ := xgetFixture(t, good, "binary")
-		p.GOARCH = "arm64"
+		p.GOARCH = "riscv64"
 		if _, err := p.Path(context.Background()); err == nil {
 			t.Fatal("expected an error")
 		}
@@ -196,15 +198,43 @@ func TestXGetOverrideFromTheEnvironment(t *testing.T) {
 	}
 }
 
+// setArtifact edits the amd64 artifact of p's pin.
+func setArtifact(p *XGetProvider, edit func(*PinArtifact)) {
+	a := p.Pin.Artifacts["amd64"]
+	edit(&a)
+	p.Pin.Artifacts["amd64"] = a
+}
+
 func TestDefaultXGetPinLooksRight(t *testing.T) {
 	p := DefaultXGetPin
-	for name, h := range map[string]string{"zip": p.ZipSHA256, "exe": p.ExeSHA256} {
-		if !sha256Re.MatchString(h) {
-			t.Errorf("%s hash %q is not 64 hex digits", name, h)
+	for _, arch := range []string{"amd64", "arm64"} { // every architecture goreleaser builds
+		a, err := p.For(arch)
+		if err != nil {
+			t.Errorf("%s: %v", arch, err)
+			continue
+		}
+		for name, h := range map[string]string{"zip": a.ZipSHA256, "exe": a.ExeSHA256} {
+			if !sha256Re.MatchString(h) {
+				t.Errorf("%s %s hash %q is not 64 hex digits", arch, name, h)
+			}
+		}
+		if !strings.HasPrefix(a.URL, "https://") || !strings.Contains(a.URL, p.Version) || !strings.Contains(a.URL, "windows_"+arch) {
+			t.Errorf("%s URL %q does not match version %s and architecture", arch, a.URL, p.Version)
 		}
 	}
-	if !strings.HasPrefix(p.URL, "https://") || !strings.Contains(p.URL, p.Version) {
-		t.Errorf("URL %q does not match version %s", p.URL, p.Version)
+	if a, b := p.Artifacts["amd64"], p.Artifacts["arm64"]; a.ZipSHA256 == b.ZipSHA256 || a.ExeSHA256 == b.ExeSHA256 {
+		t.Error("amd64 and arm64 share a hash; one of them was copied")
+	}
+}
+
+func TestXGetInstallsTheArchitecturesOwnBuild(t *testing.T) {
+	archive := makeZip(t, map[string]string{"xget.exe": "arm-binary"})
+	p, _ := xgetFixture(t, archive, "arm-binary")
+	p.Pin.Artifacts["arm64"] = p.Pin.Artifacts["amd64"]
+	delete(p.Pin.Artifacts, "amd64")
+	p.GOARCH = "arm64"
+	if _, err := p.Path(context.Background()); err != nil {
+		t.Fatalf("arm64 install: %v", err)
 	}
 }
 

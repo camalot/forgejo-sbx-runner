@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -177,6 +178,30 @@ func TestVersionFromTag(t *testing.T) {
 	} {
 		if got := versionFromTag(tag); got != want {
 			t.Errorf("versionFromTag(%q) = %q, want %q", tag, got, want)
+		}
+	}
+}
+
+func TestFetchWingetAsksForTheToolsArchitecture(t *testing.T) {
+	for arch, want := range map[string]string{ArchAMD64: "x64", ArchARM64: "arm64", "": "x64"} {
+		var gotArgs []string
+		a := &Acquirer{Run: func(_ context.Context, _ string, args ...string) (string, error) {
+			gotArgs = args
+			_ = os.WriteFile(filepath.Join(argAfter(args, "--download-directory"), "p.msi"), []byte("x"), 0o600)
+			return "", nil
+		}}
+		tl, err := Tool{Name: "p", Version: "1", Winget: "V.P", File: "p.msi", Arch: []string{ArchAMD64, ArchARM64}}.Resolve(arch)
+		if arch == "" {
+			tl, err = Tool{Name: "p", Version: "1", Winget: "V.P", File: "p.msi"}, nil
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Fetch(context.Background(), tl, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		if got := argAfter(gotArgs, "--architecture"); got != want {
+			t.Errorf("arch %q: --architecture %q, want %q", arch, got, want)
 		}
 	}
 }

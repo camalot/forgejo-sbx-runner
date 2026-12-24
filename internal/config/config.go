@@ -241,6 +241,7 @@ func validateListen(key, addr string) error {
 	if host == "localhost" {
 		return nil
 	}
+	// ALLOW 0.0.0.0
 	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
 		return fmt.Errorf("%s host %q must be localhost or a loopback address: the endpoint has no authentication", key, host)
 	}

@@ -100,11 +100,19 @@ func (a *Acquirer) fetchWinget(ctx context.Context, t Tool, dst io.Writer) error
 	// winget checks the installer against the hash in its own manifest; the
 	// manifest's sha256 then pins what we got.
 	if _, err := a.run(ctx, "winget", "download", "--id", t.Winget, "--exact", "--version", t.Version,
-		"--architecture", "x64", "--download-directory", dir,
+		"--architecture", wingetArch(t.ResolvedArch()), "--download-directory", dir,
 		"--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"); err != nil {
 		return err
 	}
 	return copyOnlyFile(dir, dst, ".yaml", ".yml") // winget also leaves the package manifest
+}
+
+// wingetArch is winget's name for a Go architecture; x64 when unknown.
+func wingetArch(arch string) string {
+	if arch == ArchARM64 {
+		return "arm64"
+	}
+	return "x64"
 }
 
 func (a *Acquirer) fetchXGet(ctx context.Context, t Tool, dst io.Writer) error {

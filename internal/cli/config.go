@@ -11,9 +11,41 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// defaultConfigFile is where `config init` writes when --output is not given.
-// It is the first location loadConfig searches.
+// defaultConfigFile is the config file name.
 const defaultConfigFile = appName + ".yml"
+
+// userConfigDir is the per-user config directory, ~/.config/forgejo. It is
+// the literal path on every OS (not %AppData%), where `config init` writes by
+// default. It is empty when the home directory is unknown.
+func userConfigDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".config", "forgejo")
+}
+
+// configSearchDirs are the directories loadConfig searches, in order: the
+// current directory, ~/.config/forgejo, then ~/.config/sbx-runner (an earlier
+// convention, still read).
+func configSearchDirs() []string {
+	dirs := []string{"."}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		dirs = append(dirs,
+			filepath.Join(home, ".config", "forgejo"),
+			filepath.Join(home, ".config", appName))
+	}
+	return dirs
+}
+
+// defaultConfigPath is where `config init` writes when --output is not given:
+// ~/.config/forgejo/sbx-runner.yml, or ./sbx-runner.yml if there is no home directory.
+func defaultConfigPath() string {
+	if dir := userConfigDir(); dir != "" {
+		return filepath.Join(dir, defaultConfigFile)
+	}
+	return defaultConfigFile
+}
 
 func newConfigCommand() *cobra.Command {
 	cmd := &cobra.Command{
@@ -65,7 +97,7 @@ func newConfigInitCommand() *cobra.Command {
 	}
 
 	f := cmd.Flags()
-	f.StringVarP(&output, "output", "o", defaultConfigFile, "path of the file to write")
+	f.StringVarP(&output, "output", "o", defaultConfigPath(), "path of the file to write")
 	f.BoolVar(&force, "force", false, "overwrite the output file if it already exists")
 
 	// One flag per config key, named after its YAML path (underscores become hyphens).

@@ -233,7 +233,7 @@ sbx-runner --config C:\ProgramData\sbx-runner\sbx-runner.yml version
 ```
 
 If you do not pass `--config`, the command looks in the current directory and
-then in the user config directory of the account running it, which differs
+then in `~/.config/forgejo/` and `~/.config/sbx-runner/` of the account running it, which differs
 between accounts.
 
 ### 8. Provision the tools

@@ -26,8 +26,9 @@ type Change struct {
 	NewVersion string // equals OldVersion when there is nothing to do
 	OldSHA256  string
 	NewSHA256  string
-	Skipped    string // why the tool was not checked, if it was not
-	Err        error  // why checking failed
+	Skipped    string   // why the tool was not checked, if it was not
+	Stale      []string // other architectures whose sha256 is now out of date (their build was not fetched)
+	Err        error    // why checking failed
 }
 
 // Updated reports whether the tool has a new version to apply.
@@ -38,10 +39,12 @@ func (c Change) Updated() bool {
 // UpdateManifest looks up the newest version of every winget and xget tool in
 // data (limited to names, if given), downloads each new one to compute its
 // SHA-256, and returns the manifest with versions, tags and hashes rewritten.
+// Only arch's build is downloaded, so only its hash is rewritten; a tool with a
+// different hash for another architecture reports it in Change.Stale.
 // Comments and layout are kept. Tools with a plain source are skipped, because
 // there is nowhere to ask for a newer version. A tool that fails is reported in
 // its Change and left as it was. If nothing changed, the returned bytes equal data.
-func UpdateManifest(ctx context.Context, data []byte, names []string, u Updater) ([]byte, []Change, error) {
+func UpdateManifest(ctx context.Context, arch string, data []byte, names []string, u Updater) ([]byte, []Change, error) {
 	if _, err := ParseManifest(data); err != nil {
 		return nil, nil, err
 	}
@@ -63,14 +66,19 @@ func UpdateManifest(ctx context.Context, data []byte, names []string, u Updater)
 		if len(names) > 0 && !slices.Contains(names, t.Name) {
 			continue
 		}
-		c := Change{Name: t.Name, OldVersion: t.Version, NewVersion: t.Version, OldSHA256: t.SHA256, NewSHA256: t.SHA256}
+		r, err := t.Resolve(arch)
+		if err != nil {
+			changes = append(changes, Change{Name: t.Name, OldVersion: t.Version, NewVersion: t.Version, Skipped: err.Error()})
+			continue
+		}
+		c := Change{Name: t.Name, OldVersion: t.Version, NewVersion: t.Version, OldSHA256: r.SHA256, NewSHA256: r.SHA256}
 		if t.Winget == "" && t.XGet == "" {
 			c.Skipped = "plain source: update the version and hash by hand"
 			changes = append(changes, c)
 			continue
 		}
 
-		rel, err := u.Latest(ctx, t)
+		rel, err := u.Latest(ctx, r)
 		if err != nil {
 			c.Err = err
 			changes = append(changes, c)
@@ -81,7 +89,7 @@ func UpdateManifest(ctx context.Context, data []byte, names []string, u Updater)
 			continue
 		}
 
-		next := t
+		next := r
 		next.Version = rel.Version
 		if t.XGet != "" {
 			next.Tag = rel.Tag
@@ -100,7 +108,16 @@ func UpdateManifest(ctx context.Context, data []byte, names []string, u Updater)
 		if t.XGet != "" {
 			setScalar(node, "tag", next.Tag, "version")
 		}
-		setScalar(node, "sha256", c.NewSHA256, "")
+		if block := archBlock(node, arch); block != nil && t.ARM64 != nil && t.ARM64.SHA256 != "" {
+			setScalar(block, "sha256", c.NewSHA256, "")
+		} else {
+			setScalar(node, "sha256", c.NewSHA256, "")
+		}
+		for _, other := range []string{ArchAMD64, ArchARM64} {
+			if o, err := t.Resolve(other); other != arch && err == nil && o.SHA256 != c.OldSHA256 {
+				changes[len(changes)-1].Stale = append(changes[len(changes)-1].Stale, other)
+			}
+		}
 	}
 
 	var applied bool
@@ -125,6 +142,20 @@ func UpdateManifest(ctx context.Context, data []byte, names []string, u Updater)
 		return nil, changes, fmt.Errorf("updated manifest is invalid (not written): %w", err)
 	}
 	return buf.Bytes(), changes, nil
+}
+
+// archBlock returns the mapping under the tool's "arm64" key when arch is
+// arm64, or nil.
+func archBlock(tool *yaml.Node, arch string) *yaml.Node {
+	if arch != ArchARM64 {
+		return nil
+	}
+	for i := 0; i+1 < len(tool.Content); i += 2 {
+		if tool.Content[i].Value == ArchARM64 && tool.Content[i+1].Kind == yaml.MappingNode {
+			return tool.Content[i+1]
+		}
+	}
+	return nil
 }
 
 // toolsSequence returns the node holding the list under the top-level "tools" key.

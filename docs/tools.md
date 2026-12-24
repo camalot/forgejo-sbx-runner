@@ -59,6 +59,14 @@ recompute the hash:
   `git`. For a newer version take the file name from repo.msys2.org/msys/x86_64/.
   There is no `unrar`: the maintained option is 7-Zip, which is not in the defaults.
 
+Architectures: the defaults carry amd64 values plus an `arm64:` block for
+`forgejo-runner`, `git`, `node`, `curl`, `yq` and `jq` (see
+[Architectures](#architectures)). `wget`, `unzip` and `zip` have no arm64 build
+in the defaults (the MSYS2 packages exist only for x86_64, and would not match
+an arm64 PortableGit), so on an arm64 host `tools sync` and `run` fail naming
+them until you remove them from your profiles. The arm64 hashes were computed
+from the published downloads; they have not been tried on a real arm64 host.
+
 The defaults will change between releases. They are never applied to an existing
 file: run `tools diff` after upgrading to see what is new, and copy entries over
 or `tools init --force` into a fresh file.
@@ -86,8 +94,8 @@ needs either program.
 tool uses winget and it is missing.
 
 **xget** is installed by sbx-runner itself. This release is pinned to one xget
-version (URL, archive SHA-256 and `xget.exe` SHA-256 are in the source,
-`DefaultXGetPin`). The first time a tool needs it, sbx-runner downloads that
+version (the URL, archive SHA-256 and `xget.exe` SHA-256 for each of amd64
+and arm64 are in the source, `DefaultXGetPin`; the host's architecture picks one). The first time a tool needs it, sbx-runner downloads that
 archive into `<data_dir>\bin`, checks the hash before extracting, extracts only
 `xget.exe`, and checks it again. The hash is verified before **every** run, so
 an executable that another account replaced is discarded and reinstalled instead
@@ -155,6 +163,40 @@ tools:
 | `install` | for `exe`, `script` | Installer arguments (`msi`, `exe`) or a PowerShell snippet (`script`). |
 | `path_add` | no | Directories to put on `PATH`. Relative entries are under `C:\tools\<name>`; absolute entries are used as written. Relative entries may not contain `..`. |
 | `profiles` | no | Profiles that include this tool. Defaults to `[base]`. |
+
+### Architectures
+
+The values on a tool are for amd64. The sandbox has the same architecture as the
+host, so on an arm64 host sbx-runner uses the tool's `arm64:` block instead:
+
+```yaml
+  - name: node
+    version: 26.12.1
+    source: https://nodejs.org/dist/v26.12.1/node-v26.12.1-win-x64.zip
+    sha256: b3efd5c7...
+    kind: zip
+    path_add: [node-v26.12.1-win-x64]
+    arm64:
+      source: https://nodejs.org/dist/v26.12.1/node-v26.12.1-win-arm64.zip
+      sha256: 34567581...
+      path_add: [node-v26.12.1-win-arm64]
+```
+
+| Key | Meaning |
+| --- | --- |
+| `arm64` | Optional block. `source`, `sha256`, `file`, `install` and `path_add` replace the tool's own values on arm64; anything left out is inherited. `name`, `version`, `kind`, `winget`, `xget`, `tag` and `profiles` are shared. |
+| `arch` | Optional list of architectures the tool's own values serve; default `[amd64]`. Use `[amd64, arm64]` for something that is the same on both (and has no `arm64:` block). |
+
+The block is validated like a tool: a bad arm64 hash is an error even on an
+amd64 host. A selected tool with no build for the host's architecture is an error
+naming the tool; tools in profiles you did not select are not checked. `winget`
+tools ask winget for the host's architecture, and `xget` tools get the release
+asset xget picks for this host, so put the arm64 hash in the `arm64:` block
+whatever the source.
+
+`tools update` downloads only the host's build, so it rewrites only that
+architecture's hash, and says which other architecture's hash it left stale (it
+shares the new version). Run it on the other architecture too, or fix that hash by hand.
 
 ### Kinds
 

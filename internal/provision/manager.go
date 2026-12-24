@@ -53,6 +53,7 @@ type Manager struct {
 	cfg   config.Config
 	perms Permissions
 	now   func() time.Time
+	arch  string // architecture of the host and its sandboxes; default HostArch()
 }
 
 var _ Provisioner = (*Manager)(nil)
@@ -62,6 +63,9 @@ type Option func(*Manager)
 
 // WithPermissions replaces the icacls-based permission setter.
 func WithPermissions(p Permissions) Option { return func(m *Manager) { m.perms = p } }
+
+// WithArch overrides the host architecture, for tests.
+func WithArch(arch string) Option { return func(m *Manager) { m.arch = arch } }
 
 // NewManager returns a Provisioner for cfg, which must be runnable.
 func NewManager(cfg config.Config, opts ...Option) (*Manager, error) {
@@ -73,7 +77,7 @@ func NewManager(cfg config.Config, opts ...Option) (*Manager, error) {
 			return nil, fmt.Errorf("forgejo.labels: %q must be a plain label name; sbx-runner adds the :host suffix", l)
 		}
 	}
-	m := &Manager{cfg: cfg, perms: icaclsPermissions{}, now: time.Now}
+	m := &Manager{cfg: cfg, perms: icaclsPermissions{}, now: time.Now, arch: HostArch()}
 	for _, o := range opts {
 		o(m)
 	}
@@ -86,7 +90,10 @@ func (m *Manager) Prepare(_ context.Context, runner forgejo.Runner) (run Run, er
 	if err != nil {
 		return Run{}, err
 	}
-	tools := manifest.Select(m.cfg.Tools.Profiles)
+	tools, err := manifest.SelectFor(m.arch, m.cfg.Tools.Profiles)
+	if err != nil {
+		return Run{}, err
+	}
 	for _, t := range tools {
 		if fi, err := os.Stat(t.CachePath(m.cfg.ToolCacheDir())); err != nil || fi.Size() == 0 {
 			return Run{}, fmt.Errorf("tool %s %s is not in the tool cache; run `sbx-runner tools sync`", t.Name, t.Version)

@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/camalot/forgejo-sbx-runner/internal/config"
@@ -177,7 +175,7 @@ func newRootCommandFor(a *app) *cobra.Command {
 		},
 	}
 
-	cmd.PersistentFlags().StringVar(&cfgFile, "config", "", "path to the config file (default: ./sbx-runner.yml or <user config dir>/sbx-runner/sbx-runner.yml)")
+	cmd.PersistentFlags().StringVar(&cfgFile, "config", "", "path to the config file (default: ./sbx-runner.yml ~/.config/forgejo/sbx-runner.yml or ~/.config/sbx-runner/sbx-runner.yml)")
 	cmd.PersistentFlags().String("log-level", "info", "log level: debug, info, warn, error")
 	cobra.CheckErr(v.BindPFlag("log-level", cmd.PersistentFlags().Lookup("log-level")))
 
@@ -207,9 +205,8 @@ func loadConfig(v *viper.Viper, cfgFile string) error {
 	} else {
 		v.SetConfigName(appName)
 		v.SetConfigType("yaml")
-		v.AddConfigPath(".")
-		if dir, err := os.UserConfigDir(); err == nil {
-			v.AddConfigPath(filepath.Join(dir, appName))
+		for _, dir := range configSearchDirs() {
+			v.AddConfigPath(dir)
 		}
 	}
 

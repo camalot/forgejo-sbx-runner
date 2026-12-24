@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -27,6 +28,16 @@ const (
 
 const defaultProfile = "base"
 
+// Architectures a tool can be built for. They are runtime.GOARCH values, and
+// the sandbox guest has the same architecture as the host.
+const (
+	ArchAMD64 = "amd64"
+	ArchARM64 = "arm64"
+)
+
+// HostArch is the architecture of this host, and so of its sandboxes.
+func HostArch() string { return runtime.GOARCH }
+
 // Tool is one entry of tools.yml.
 type Tool struct {
 	Name     string   `yaml:"name"`
@@ -41,7 +52,69 @@ type Tool struct {
 	Install  string   `yaml:"install"`  // see the Kind constants
 	PathAdd  []string `yaml:"path_add"` // directories for PATH; relative ones are under C:\tools\<name>
 	Profiles []string `yaml:"profiles"` // default: [base]
+
+	// Arch lists the architectures the values above serve; default [amd64].
+	// List both (for a tool that runs unchanged under emulation, or a script)
+	// to use them on arm64 as well.
+	Arch []string `yaml:"arch"`
+	// ARM64 replaces the values above on arm64 hosts. Only the fields that
+	// differ per architecture can be set.
+	ARM64 *ArchOverride `yaml:"arm64"`
+
+	arch string // set by Resolve: the architecture this value was resolved for
 }
+
+// ArchOverride is the part of a Tool that can differ per architecture. Empty
+// fields keep the tool's own value.
+type ArchOverride struct {
+	Source  string   `yaml:"source"`
+	SHA256  string   `yaml:"sha256"`
+	File    string   `yaml:"file"`
+	Install string   `yaml:"install"`
+	PathAdd []string `yaml:"path_add"`
+}
+
+// Resolve returns the tool as it applies to arch: the arm64 block merged over
+// the base values on arm64, the base values on an architecture the tool lists
+// in arch. It fails when the tool has no build for arch.
+func (t Tool) Resolve(arch string) (Tool, error) {
+	r := t
+	r.arch, r.ARM64 = arch, nil
+	if o := t.ARM64; o != nil && arch == ArchARM64 {
+		if o.Source != "" {
+			r.Source = o.Source
+		}
+		if o.SHA256 != "" {
+			r.SHA256 = o.SHA256
+		}
+		if o.File != "" {
+			r.File = o.File
+		}
+		if o.Install != "" {
+			r.Install = o.Install
+		}
+		if o.PathAdd != nil {
+			r.PathAdd = o.PathAdd
+		}
+		return r, nil
+	}
+	if slices.Contains(t.servedArchs(), arch) {
+		return r, nil
+	}
+	return Tool{}, fmt.Errorf("tool %s has no %s build: add an %s: block (or list %s under arch:) in tools.yml, or remove it from the selected profiles", t.Name, arch, arch, arch)
+}
+
+// servedArchs is the architectures the tool's base values apply to.
+func (t Tool) servedArchs() []string {
+	if len(t.Arch) == 0 {
+		return []string{ArchAMD64}
+	}
+	return t.Arch
+}
+
+// ResolvedArch is the architecture a tool was resolved for, or "" for one
+// that came straight from a manifest.
+func (t Tool) ResolvedArch() string { return t.arch }
 
 // Manifest is the parsed tools.yml.
 type Manifest struct {
@@ -104,37 +177,69 @@ func (m Manifest) Validate() error {
 		if !safeName.MatchString(t.Version) {
 			return fmt.Errorf("%s: version must be letters, digits, '.', '_' or '-'", who)
 		}
-		if err := t.validateSource(); err != nil {
+		for _, a := range t.Arch {
+			if a != ArchAMD64 && a != ArchARM64 {
+				return fmt.Errorf("%s: arch %q must be amd64 or arm64", who, a)
+			}
+		}
+		// Every architecture the tool serves must be a complete, valid tool.
+		variants := 0
+		for _, arch := range []string{ArchAMD64, ArchARM64} {
+			r, err := t.Resolve(arch)
+			if err != nil {
+				continue
+			}
+			variants++
+			if err := r.validateArch(); err != nil {
+				return fmt.Errorf("%s (%s): %w", who, arch, err)
+			}
+		}
+		if variants == 0 {
+			return fmt.Errorf("%s: arch lists no supported architecture", who)
+		}
+		if err := t.validateCommon(); err != nil {
 			return fmt.Errorf("%s: %w", who, err)
 		}
-		if !sha256Re.MatchString(t.SHA256) {
-			return fmt.Errorf("%s: sha256 must be 64 hex digits", who)
+	}
+	return nil
+}
+
+// validateCommon checks what does not depend on the architecture.
+func (t Tool) validateCommon() error {
+	for _, p := range t.Profiles {
+		if strings.TrimSpace(p) == "" {
+			return errors.New("profiles has an empty entry")
 		}
-		switch t.Kind {
-		case KindCopy, KindZip, KindMSI:
-		case KindEXE, KindScript:
-			if strings.TrimSpace(t.Install) == "" {
-				return fmt.Errorf("%s: kind %s needs install", who, t.Kind)
-			}
-		default:
-			return fmt.Errorf("%s: kind must be copy, zip, msi, exe or script", who)
+	}
+	return nil
+}
+
+// validateArch checks one architecture's resolved values.
+func (t Tool) validateArch() error {
+	if err := t.validateSource(); err != nil {
+		return err
+	}
+	if !sha256Re.MatchString(t.SHA256) {
+		return errors.New("sha256 must be 64 hex digits")
+	}
+	switch t.Kind {
+	case KindCopy, KindZip, KindMSI:
+	case KindEXE, KindScript:
+		if strings.TrimSpace(t.Install) == "" {
+			return fmt.Errorf("kind %s needs install", t.Kind)
 		}
-		file := t.CacheFile()
-		if !safeName.MatchString(file) {
-			return fmt.Errorf("%s: cached file name %q is not usable; set file", who, file)
+	default:
+		return errors.New("kind must be copy, zip, msi, exe or script")
+	}
+	if file := t.CacheFile(); !safeName.MatchString(file) {
+		return fmt.Errorf("cached file name %q is not usable; set file", file)
+	}
+	for _, p := range t.PathAdd {
+		if strings.TrimSpace(p) == "" {
+			return errors.New("path_add has an empty entry")
 		}
-		for _, p := range t.PathAdd {
-			if strings.TrimSpace(p) == "" {
-				return fmt.Errorf("%s: path_add has an empty entry", who)
-			}
-			if !windowsRooted(p) && hasDotDot(p) {
-				return fmt.Errorf("%s: path_add %q must not climb out of the tool directory", who, p)
-			}
-		}
-		for _, p := range t.Profiles {
-			if strings.TrimSpace(p) == "" {
-				return fmt.Errorf("%s: profiles has an empty entry", who)
-			}
+		if !windowsRooted(p) && hasDotDot(p) {
+			return fmt.Errorf("path_add %q must not climb out of the tool directory", p)
 		}
 	}
 	return nil
@@ -200,18 +305,24 @@ func (t Tool) CachePath(cacheDir string) string {
 	return filepath.Join(cacheDir, t.Name, t.Version, t.CacheFile())
 }
 
-// Select returns the tools belonging to any of profiles, in manifest order.
-func (m Manifest) Select(profiles []string) []Tool {
+// SelectFor returns the tools belonging to any of profiles, in manifest order,
+// resolved for arch. It fails if a selected tool has no build for arch, naming
+// every such tool; tools in other profiles are not checked.
+func (m Manifest) SelectFor(arch string, profiles []string) ([]Tool, error) {
 	var out []Tool
+	var errs []error
 	for _, t := range m.Tools {
-		for _, p := range t.Profiles {
-			if slices.Contains(profiles, p) {
-				out = append(out, t)
-				break
-			}
+		if !slices.ContainsFunc(t.Profiles, func(p string) bool { return slices.Contains(profiles, p) }) {
+			continue
 		}
+		r, err := t.Resolve(arch)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		out = append(out, r)
 	}
-	return out
+	return out, errors.Join(errs...)
 }
 
 // windowsRooted reports whether p is absolute on Windows, whatever OS this runs on.

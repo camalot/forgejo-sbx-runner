@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -65,7 +66,7 @@ func TestUpdateManifestRewritesVersionsTagsAndHashesKeepingComments(t *testing.T
 		latest:  map[string]Release{"runner": {Version: "2.0.0", Tag: "v2.0.0"}, "node": {Version: "26"}},
 		content: map[string]string{"runner 2.0.0": "new runner", "node 26": "new node"},
 	}
-	out, changes, err := UpdateManifest(context.Background(), []byte(updateYAML), nil, u)
+	out, changes, err := UpdateManifest(context.Background(), ArchAMD64, []byte(updateYAML), nil, u)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +112,7 @@ func TestUpdateManifestAddsAMissingTag(t *testing.T) {
 		latest:  map[string]Release{"runner": {Version: "2.0.0", Tag: "v2.0.0"}, "node": {Version: "25"}},
 		content: map[string]string{"runner 2.0.0": "x"},
 	}
-	out, _, err := UpdateManifest(context.Background(), []byte(in), nil, u)
+	out, _, err := UpdateManifest(context.Background(), ArchAMD64, []byte(in), nil, u)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +124,7 @@ func TestUpdateManifestAddsAMissingTag(t *testing.T) {
 
 func TestUpdateManifestNothingToDoReturnsTheInputUnchanged(t *testing.T) {
 	u := &fakeUpdater{latest: map[string]Release{"runner": {Version: "1.0.0", Tag: "v1.0.0"}, "node": {Version: "25"}}}
-	out, changes, err := UpdateManifest(context.Background(), []byte(updateYAML), nil, u)
+	out, changes, err := UpdateManifest(context.Background(), ArchAMD64, []byte(updateYAML), nil, u)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +147,7 @@ func TestUpdateManifestLeavesAFailingToolAloneAndUpdatesTheRest(t *testing.T) {
 		content: map[string]string{"node 26": "n"},
 		errs:    map[string]error{"runner": errors.New("rate limited")},
 	}
-	out, changes, err := UpdateManifest(context.Background(), []byte(updateYAML), nil, u)
+	out, changes, err := UpdateManifest(context.Background(), ArchAMD64, []byte(updateYAML), nil, u)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +161,7 @@ func TestUpdateManifestLeavesAFailingToolAloneAndUpdatesTheRest(t *testing.T) {
 
 	// A failed download is reported, and the tool keeps its old pin.
 	u = &fakeUpdater{latest: map[string]Release{"node": {Version: "26"}, "runner": {Version: "1.0.0", Tag: "v1.0.0"}}}
-	_, changes, err = UpdateManifest(context.Background(), []byte(updateYAML), []string{"node"}, u)
+	_, changes, err = UpdateManifest(context.Background(), ArchAMD64, []byte(updateYAML), []string{"node"}, u)
 	if err != nil || len(changes) != 1 || changes[0].Err == nil {
 		t.Errorf("changes = %+v, err = %v", changes, err)
 	}
@@ -168,14 +169,14 @@ func TestUpdateManifestLeavesAFailingToolAloneAndUpdatesTheRest(t *testing.T) {
 
 func TestUpdateManifestRestrictsToNamedTools(t *testing.T) {
 	u := &fakeUpdater{latest: map[string]Release{"node": {Version: "25"}}}
-	_, changes, err := UpdateManifest(context.Background(), []byte(updateYAML), []string{"node"}, u)
+	_, changes, err := UpdateManifest(context.Background(), ArchAMD64, []byte(updateYAML), []string{"node"}, u)
 	if err != nil || len(changes) != 1 || changes[0].Name != "node" {
 		t.Fatalf("changes = %+v, err = %v", changes, err)
 	}
 }
 
 func TestUpdateManifestRejectsAnInvalidManifest(t *testing.T) {
-	if _, _, err := UpdateManifest(context.Background(), []byte("tools:\n  - name: x\n"), nil, &fakeUpdater{}); err == nil {
+	if _, _, err := UpdateManifest(context.Background(), ArchAMD64, []byte("tools:\n  - name: x\n"), nil, &fakeUpdater{}); err == nil {
 		t.Fatal("expected a validation error")
 	}
 }
@@ -313,5 +314,87 @@ func TestDefaultManifestShipsTheHTTPClientsAsPinnedZips(t *testing.T) {
 		if tool.Kind != KindZip || tool.Source == "" || len(tool.SHA256) != 64 || len(tool.PathAdd) != 1 || tool.PathAdd[0] != pathAdd {
 			t.Errorf("%s = %+v, want a pinned zip source with path_add %q", name, tool, pathAdd)
 		}
+	}
+}
+
+const archUpdateYAML = `tools:
+  - name: runner
+    version: "1.0.0"
+    tag: v1.0.0
+    xget: o/runner
+    sha256: ` + zeros + `
+    kind: copy
+    file: runner.exe
+    arm64:
+      sha256: ` + ones + `
+`
+
+func TestUpdateManifestWritesTheHostArchitecturesHash(t *testing.T) {
+	newer := func() *fakeUpdater {
+		return &fakeUpdater{
+			latest:  map[string]Release{"runner": {Version: "2.0.0", Tag: "v2.0.0"}},
+			content: map[string]string{"runner 2.0.0": "new runner"},
+		}
+	}
+	want := hexSum("new runner")
+
+	out, changes, err := UpdateManifest(context.Background(), ArchARM64, []byte(archUpdateYAML), nil, newer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := ParseManifest(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Tools[0].SHA256 != zeros || m.Tools[0].ARM64.SHA256 != want {
+		t.Errorf("arm64 host: base = %s, arm64 = %s; want only the arm64 hash to change to %s", m.Tools[0].SHA256, m.Tools[0].ARM64.SHA256, want)
+	}
+	if len(changes[0].Stale) != 1 || changes[0].Stale[0] != ArchAMD64 {
+		t.Errorf("Stale = %v, want [amd64]", changes[0].Stale)
+	}
+
+	out, changes, err = UpdateManifest(context.Background(), ArchAMD64, []byte(archUpdateYAML), nil, newer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ = ParseManifest(out); m.Tools[0].SHA256 != want || m.Tools[0].ARM64.SHA256 != ones {
+		t.Errorf("amd64 host: base = %s, arm64 = %s; want only the base hash to change", m.Tools[0].SHA256, m.Tools[0].ARM64.SHA256)
+	}
+	if len(changes[0].Stale) != 1 || changes[0].Stale[0] != ArchARM64 {
+		t.Errorf("Stale = %v, want [arm64]", changes[0].Stale)
+	}
+}
+
+func TestUpdateManifestSkipsAToolWithoutABuildForTheHost(t *testing.T) {
+	_, changes, err := UpdateManifest(context.Background(), ArchARM64, []byte(updateYAML), []string{"runner"}, &fakeUpdater{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changes[0].Skipped == "" || !strings.Contains(changes[0].Skipped, "arm64") {
+		t.Errorf("Skipped = %q, want a note about arm64", changes[0].Skipped)
+	}
+}
+
+func TestDefaultManifestHasArm64Builds(t *testing.T) {
+	m, err := ParseManifest(DefaultManifest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	withArm64 := []string{"forgejo-runner", "git", "node", "curl", "yq", "jq"}
+	for _, tl := range m.Tools {
+		arm, err := tl.Resolve(ArchARM64)
+		if !slices.Contains(withArm64, tl.Name) {
+			continue // wget, unzip and zip have no arm64 build yet; see docs/tools.md
+		}
+		if err != nil {
+			t.Errorf("%s: %v", tl.Name, err)
+			continue
+		}
+		if arm.SHA256 == tl.SHA256 {
+			t.Errorf("%s: the arm64 sha256 equals the amd64 one, so it was copied", tl.Name)
+		}
+	}
+	if _, err := m.SelectFor(ArchARM64, []string{"base"}); err == nil {
+		t.Error("expected the amd64-only tools to be reported on arm64")
 	}
 }

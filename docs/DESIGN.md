@@ -298,6 +298,10 @@ manifest edit, not a code change.
   `version`, `source` (URL or local file), `sha256`, `kind` (`zip` | `msi` |
   `exe` | `script`), `install` (args or a PowerShell snippet), `path_add`
   (directories to put on PATH), and `profiles` (which label profiles need it).
+  An optional `arm64:` block overrides `source`, `sha256`, `file`, `install` and
+  `path_add` on arm64 hosts (the guest has the host's architecture; `arch:` lists
+  architectures the base values also serve). A selected tool with no build for the host
+  fails with the tool's name. Per-architecture values are not yet tested on a real arm64 host.
 - `sbx-runner tools sync` downloads each source once, **verifies the
   SHA-256**, and stores it in a host `toolcache\` folder (never re-downloaded
   per job). That folder is mapped **read-only** into the guest as `tools\`.
@@ -663,7 +667,7 @@ anything for real, and the lock and stop event between two different accounts.
 
 | Check | Result when it fails |
 | --- | --- |
-| A config file was found (`./sbx-runner.yml` or the user config dir), or `forgejo.instance` came from a flag or environment variable | Fails: run `sbx-runner config init --forgejo.instance ...`. |
+| A config file was found (`./sbx-runner.yml`, `~/.config/forgejo/sbx-runner.yml` or `~/.config/sbx-runner/sbx-runner.yml`), or `forgejo.instance` came from a flag or environment variable | Fails: run `sbx-runner config init --forgejo.instance ...`. |
 | A stored API token exists | Fails: run `sbx-runner register`. |
 | `tools.yml` exists at `<data_dir>\tools.yml` | Writes the embedded defaults (the same code as `tools init`, no subprocess) and logs it. If `tools.manifest` names a path that is missing, it fails instead: the operator chose that path. |
 | Forgejo is reachable and >= 15 | Fails with the Forgejo error. |

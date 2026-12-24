@@ -118,13 +118,115 @@ func TestSelectByProfile(t *testing.T) {
 		}
 		return
 	}
-	if got := names(m.Select([]string{"base"})); !reflect.DeepEqual(got, []string{"a", "c"}) {
+	sel := func(profiles ...string) []Tool {
+		out, err := m.SelectFor(ArchAMD64, profiles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if got := names(sel("base")); !reflect.DeepEqual(got, []string{"a", "c"}) {
 		t.Errorf("base = %v", got)
 	}
-	if got := names(m.Select([]string{"base", "dotnet"})); !reflect.DeepEqual(got, []string{"a", "b", "c"}) {
+	if got := names(sel("base", "dotnet")); !reflect.DeepEqual(got, []string{"a", "b", "c"}) {
 		t.Errorf("both = %v (manifest order, no duplicates)", got)
 	}
-	if got := m.Select([]string{"none"}); len(got) != 0 {
+	if got := sel("none"); len(got) != 0 {
 		t.Errorf("none = %v", got)
+	}
+}
+
+// mustSelect selects tools for the host architecture, failing the test on an error.
+func mustSelect(t *testing.T, m Manifest, profiles []string) []Tool {
+	t.Helper()
+	tools, err := m.SelectFor(HostArch(), profiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tools
+}
+
+const archManifest = `
+tools:
+  - name: node
+    version: "26"
+    source: https://example.test/node-win-x64.zip
+    sha256: ` + zeros + `
+    kind: zip
+    path_add: [node-win-x64]
+    arm64:
+      source: https://example.test/node-win-arm64.zip
+      sha256: ` + ones + `
+      path_add: [node-win-arm64]
+  - name: scripts
+    version: "1"
+    source: https://example.test/scripts.zip
+    sha256: ` + zeros + `
+    kind: zip
+    arch: [amd64, arm64]
+  - name: x64only
+    version: "1"
+    source: https://example.test/x.zip
+    sha256: ` + zeros + `
+    kind: zip
+    profiles: [extra]
+`
+
+const ones = "1111111111111111111111111111111111111111111111111111111111111111"
+
+func TestResolveUsesTheArchitecturesOwnValues(t *testing.T) {
+	m, err := ParseManifest([]byte(archManifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	amd, err := m.SelectFor(ArchAMD64, []string{"base"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	arm, err := m.SelectFor(ArchARM64, []string{"base"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if amd[0].SHA256 != zeros || !strings.HasSuffix(amd[0].Source, "x64.zip") || amd[0].PathAdd[0] != "node-win-x64" {
+		t.Errorf("amd64 node = %+v", amd[0])
+	}
+	if arm[0].SHA256 != ones || !strings.HasSuffix(arm[0].Source, "arm64.zip") || arm[0].PathAdd[0] != "node-win-arm64" {
+		t.Errorf("arm64 node = %+v", arm[0])
+	}
+	if arm[0].ResolvedArch() != ArchARM64 || arm[0].CacheFile() != "node-win-arm64.zip" {
+		t.Errorf("arm64 node arch/file = %s/%s", arm[0].ResolvedArch(), arm[0].CacheFile())
+	}
+	if arm[1].Name != "scripts" || arm[1].SHA256 != zeros {
+		t.Errorf("a tool that lists arm64 under arch keeps its base values: %+v", arm[1])
+	}
+}
+
+func TestSelectForFailsForAToolWithoutABuildForTheArchitecture(t *testing.T) {
+	m, err := ParseManifest([]byte(archManifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SelectFor(ArchARM64, []string{"base"}); err != nil {
+		t.Errorf("the base profile has arm64 builds: %v", err)
+	}
+	_, err = m.SelectFor(ArchARM64, []string{"base", "extra"})
+	if err == nil || !strings.Contains(err.Error(), "x64only has no arm64 build") {
+		t.Fatalf("err = %v, want it to name x64only and arm64", err)
+	}
+	if _, err := m.SelectFor(ArchAMD64, []string{"base", "extra"}); err != nil {
+		t.Errorf("amd64: %v", err)
+	}
+}
+
+func TestArchBlockIsValidatedLikeATool(t *testing.T) {
+	bad := strings.Replace(archManifest, ones, "nothex", 1)
+	if _, err := ParseManifest([]byte(bad)); err == nil || !strings.Contains(err.Error(), "arm64") || !strings.Contains(err.Error(), "sha256") {
+		t.Errorf("a bad arm64 sha256 = %v, want an arm64 sha256 error", err)
+	}
+	if _, err := ParseManifest([]byte(strings.Replace(archManifest, "arch: [amd64, arm64]", "arch: [riscv64]", 1))); err == nil {
+		t.Error("an unknown arch should be rejected")
+	}
+	if _, err := ParseManifest([]byte(strings.Replace(archManifest, "      source: https://example.test/node-win-arm64.zip\n", "      sourc: x\n", 1))); err == nil {
+		t.Error("an unknown key in the arm64 block should be rejected")
 	}
 }

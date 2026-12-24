@@ -73,7 +73,10 @@ func newToolsSyncCommand(a *app, use string) *cobra.Command {
 			if err != nil {
 				return manifestError(cfg.ToolsManifestPath(), err)
 			}
-			tools := manifest.Select(profiles)
+			tools, err := manifest.SelectFor(provision.HostArch(), profiles)
+			if err != nil {
+				return manifestError(cfg.ToolsManifestPath(), err)
+			}
 			out := cmd.OutOrStdout()
 			if len(tools) == 0 {
 				_, _ = fmt.Fprintf(out, "No tools in profiles %v in %s.\n", profiles, cfg.ToolsManifestPath())
@@ -218,7 +221,9 @@ func newToolsListCommand(a *app) *cobra.Command {
 				return manifestError(cfg.ToolsManifestPath(), err)
 			}
 			selected := map[string]bool{}
-			for _, t := range m.Select(cfg.Tools.Profiles) {
+			// A tool with no build for this host is listed (as not selectable) rather than an error.
+			selectedTools, _ := m.SelectFor(provision.HostArch(), cfg.Tools.Profiles)
+			for _, t := range selectedTools {
 				selected[t.Name] = true
 			}
 			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
@@ -258,7 +263,7 @@ func newToolsUpdateCommand(a *app) *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 
-			next, changes, err := provision.UpdateManifest(cmd.Context(), data, names, a.source())
+			next, changes, err := provision.UpdateManifest(cmd.Context(), provision.HostArch(), data, names, a.source())
 			if err != nil {
 				return err
 			}
@@ -284,7 +289,10 @@ func newToolsUpdateCommand(a *app) *cobra.Command {
 					_, _ = fmt.Fprintf(out, "%s: skipped (%s)\n", c.Name, c.Skipped)
 				case c.Updated():
 					updates++
-					_, _ = fmt.Fprintf(out, "%s: %s -> %s\n    sha256 %s\n", c.Name, c.OldVersion, c.NewVersion, c.NewSHA256)
+					_, _ = fmt.Fprintf(out, "%s: %s -> %s\n    sha256 %s (%s)\n", c.Name, c.OldVersion, c.NewVersion, c.NewSHA256, provision.HostArch())
+					if len(c.Stale) > 0 {
+						_, _ = fmt.Fprintf(out, "    NOTE: the %s sha256 was not updated (only this host's build is downloaded); update it on a %s host or by hand\n", strings.Join(c.Stale, ", "), strings.Join(c.Stale, "/"))
+					}
 				default:
 					_, _ = fmt.Fprintf(out, "%s: %s is the latest\n", c.Name, c.OldVersion)
 				}

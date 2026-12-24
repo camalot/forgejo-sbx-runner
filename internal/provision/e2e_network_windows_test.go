@@ -80,7 +80,7 @@ Set-Content -LiteralPath C:\sbx\out\net.txt -Value $results`
 	if err := ProtectToolCache(cfg.ToolCacheDir(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := SyncTools(context.Background(), cfg.ToolCacheDir(), m.Select(cfg.Tools.Profiles), nil); err != nil {
+	if _, err := SyncTools(context.Background(), cfg.ToolCacheDir(), mustSelect(t, m, cfg.Tools.Profiles), nil); err != nil {
 		t.Fatal(err)
 	}
 

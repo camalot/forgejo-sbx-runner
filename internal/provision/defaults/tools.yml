@@ -5,6 +5,11 @@
 # read-only tool cache. Windows Sandbox has no winget or Store, so winget and
 # xget run on the HOST only.
 #
+# Architectures: the values on a tool are for amd64. An `arm64:` block replaces
+# source, sha256, file, install or path_add on arm64 hosts (the sandbox has the host's
+# architecture). A tool with no arm64 block (and no `arch: [amd64, arm64]`) fails
+# `tools sync` and `run` on arm64, naming the tool: remove it from your profiles there.
+#
 # Add your own tools below. Newer versions of winget and xget tools come from
 # `sbx-runner tools update`, which rewrites version, tag and sha256 for you.
 tools:
@@ -18,6 +23,8 @@ tools:
     kind: copy
     file: forgejo-runner.exe
     path_add: ["."]
+    arm64:
+      sha256: 51be5a751eacd1f292e26f3cb78c2bdb08959527df13d319726197ae7b6518cd
 
   # PortableGit (a 7-Zip self-extracting archive) rather than the Git installer or
   # MinGit: it includes bash, which `shell: bash` steps need. It extracts into
@@ -31,6 +38,9 @@ tools:
     kind: exe
     install: -y -o"C:\tools\git"
     path_add: [cmd, bin]
+    arm64:
+      source: https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/PortableGit-2.56.1.2-arm64.7z.exe
+      sha256: 6f417e0941afd7fb2db81ffea2984bb77b8df23e595cb183bc38fb3b6d43e30e
 
   # Node comes from the nodejs.org zip, not winget's MSI: extracting a zip takes
   # seconds, the MSI took ~135 s in the sandbox. `tools update` does not manage
@@ -42,6 +52,10 @@ tools:
     sha256: b3efd5c70cba3308ed46e7e699a9b8aac075bbc6b027fcb39c84c31acc25e2b4
     kind: zip
     path_add: [node-v26.12.1-win-x64]
+    arm64:
+      source: https://nodejs.org/dist/v26.12.1/node-v26.12.1-win-arm64.zip
+      sha256: 34567581ee63967b37afb6b7a0cc63a2d550a43d5d838adb75982d7e356f2e2c
+      path_add: [node-v26.12.1-win-arm64]
 
   # curl and wget: plain zips with pinned hashes (not managed by `tools update`).
   # To bump curl, change the version in the URL and path_add, and the sha256 (curl.se
@@ -52,6 +66,10 @@ tools:
     sha256: 12ebcfb9d525207a0857bebbaa06e7d5864cce0c862ea8b26aaa58ee70698d4a
     kind: zip
     path_add: [curl-8.24.0_1-win64-mingw\bin]
+    arm64:
+      source: https://curl.se/windows/dl-8.24.0_1/curl-8.24.0_1-win64a-mingw.zip
+      sha256: 92f4639b44687f58b60bcb19ab5d96b2464becf765db1fa13c63354e47b9e1fa
+      path_add: [curl-8.24.0_1-win64a-mingw\bin]
 
   - name: wget
     version: 1.25.0
@@ -92,6 +110,8 @@ tools:
     kind: copy
     file: yq.exe
     path_add: ["."]
+    arm64:
+      sha256: 61df85a6fb61fbd44fd3f73032463ebbdbe9ba630e46ab46bd0820b82ef6d1a7
 
   - name: jq
     version: 1.8.2
@@ -101,3 +121,5 @@ tools:
     kind: copy
     file: jq.exe
     path_add: ["."]
+    arm64:
+      sha256: 083b5377392bc57cf27052b6d20a2d927770683bca844632901ff38b4b7b0ac7

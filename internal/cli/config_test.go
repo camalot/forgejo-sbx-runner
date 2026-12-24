@@ -116,15 +116,80 @@ func TestConfigInitWithoutInstanceUsesDefaultsAndWarns(t *testing.T) {
 	}
 }
 
-func TestConfigInitDefaultsToCurrentDirectory(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
+func TestConfigInitDefaultsToUserConfigDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
+	t.Setenv("HOME", home)        // and elsewhere
+	cwd := t.TempDir()
+	t.Chdir(cwd)
 
 	if _, _, err := runCLI(t, "config", "init"); err != nil {
 		t.Fatalf("config init: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "sbx-runner.yml")); err != nil {
-		t.Fatalf("expected sbx-runner.yml in the current directory: %v", err)
+	if _, err := os.Stat(filepath.Join(home, ".config", "forgejo", "sbx-runner.yml")); err != nil {
+		t.Fatalf("expected the file in ~/.config/forgejo: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "sbx-runner.yml")); err == nil {
+		t.Error("config init wrote into the current directory")
+	}
+}
+
+func TestLoadConfigSearchOrder(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	t.Chdir(t.TempDir())
+
+	write := func(dir string) string {
+		d := filepath.Join(home, ".config", dir)
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(d, "sbx-runner.yml")
+		if err := os.WriteFile(p, []byte("forgejo:\n  instance: https://"+dir+".example\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	used := func() string {
+		v := viper.New()
+		if err := loadConfig(v, ""); err != nil {
+			t.Fatal(err)
+		}
+		return v.ConfigFileUsed()
+	}
+
+	legacy := write("sbx-runner")
+	if got := used(); got != legacy {
+		t.Errorf("only ~/.config/sbx-runner exists: used %q, want %q", got, legacy)
+	}
+	preferred := write("forgejo")
+	if got := used(); got != preferred {
+		t.Errorf("both exist: used %q, want ~/.config/forgejo's %q", got, preferred)
+	}
+}
+
+func TestLoadConfigFindsUserConfigDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	t.Chdir(t.TempDir())
+
+	dir := filepath.Join(home, ".config", "forgejo")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "sbx-runner.yml")
+	if err := os.WriteFile(path, []byte("forgejo:\n  instance: https://git.bit13.com\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	v := viper.New()
+	if err := loadConfig(v, ""); err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if v.ConfigFileUsed() != path {
+		t.Errorf("config file used = %q, want %q", v.ConfigFileUsed(), path)
 	}
 }
 

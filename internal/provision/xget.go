@@ -19,22 +19,51 @@ import (
 // use instead of the pinned one, for hosts that cannot reach GitHub.
 const XGetEnv = "SBX_RUNNER_XGET"
 
-// XGetPin identifies the one xget release sbx-runner trusts. It is a host tool:
-// it is never copied into a sandbox. Update it, with both hashes taken from the
-// release's checksums.txt and the extracted file, when moving to a newer xget.
-type XGetPin struct {
-	Version   string
+// PinArtifact is one architecture's build of a pinned tool: where to download
+// the archive and the hashes that decide whether to trust it.
+type PinArtifact struct {
 	URL       string // zip archive
 	ZipSHA256 string
-	ExeSHA256 string // of xget.exe inside the archive
+	ExeSHA256 string // of the executable inside the archive
 }
+
+// Pin identifies the one release of a host tool sbx-runner trusts, with one
+// artifact per GOARCH (the keys are runtime.GOARCH values such as "amd64" and
+// "arm64"). Host tools are never copied into a sandbox. When moving to a newer
+// release, update every architecture, taking the archive hash from the
+// release's checksums.txt and the executable hash from the extracted file.
+type Pin struct {
+	Version   string
+	Artifacts map[string]PinArtifact
+}
+
+// For returns the artifact for arch, or an error when the pin has none.
+func (p Pin) For(arch string) (PinArtifact, error) {
+	a, ok := p.Artifacts[arch]
+	if !ok {
+		return PinArtifact{}, fmt.Errorf("no pinned build for %s", arch)
+	}
+	return a, nil
+}
+
+// XGetPin is the pin for xget.
+type XGetPin = Pin
 
 // DefaultXGetPin is the xget release this version of sbx-runner uses.
 var DefaultXGetPin = XGetPin{
-	Version:   "2.8.2",
-	URL:       "https://github.com/camalot/xget/releases/download/v2.8.2/xget_2.8.2_windows_amd64.zip",
-	ZipSHA256: "5ea2c2c122be0443b1b07f3918560bbc2bf55e843876c99c458eb3045970f406",
-	ExeSHA256: "67dbdb37122eb2920b92840dcead118487ae4226b37ccca5401cd302e670a6df",
+	Version: "2.9.0",
+	Artifacts: map[string]PinArtifact{
+		"amd64": {
+			URL:       "https://github.com/camalot/xget/releases/download/v2.9.0/xget_2.9.0_windows_amd64.zip",
+			ZipSHA256: "d8b5e40de2c885337d78720ad04c35ee059a15bf7efea2eb53576ed3128e2edb",
+			ExeSHA256: "6341c1e6f3235d1dd931f9f42566f080e2adb9019534ef2286c5eaa3ba1f41c7",
+		},
+		"arm64": {
+			URL:       "https://github.com/camalot/xget/releases/download/v2.9.0/xget_2.9.0_windows_arm64.zip",
+			ZipSHA256: "85d1c9b5937c8785cad7369d07fddc11a0d452ff7af679b1da18790db79b3e99",
+			ExeSHA256: "47e8345b3cbae196f17776c04563d9958f434f37bb47747d7ce9e77dbe0a46c1",
+		},
+	},
 }
 
 // maxXGetBytes bounds what is read from the archive and the executable.
@@ -76,6 +105,13 @@ func (p *XGetProvider) getenv(k string) string {
 	return os.Getenv(k)
 }
 
+func (p *XGetProvider) arch() string {
+	if p.GOARCH != "" {
+		return p.GOARCH
+	}
+	return runtime.GOARCH
+}
+
 func (p *XGetProvider) exePath() string { return filepath.Join(p.Dir, "xget.exe") }
 
 // Status reports the state without installing anything. The string is the
@@ -84,8 +120,10 @@ func (p *XGetProvider) Status() (XGetState, string) {
 	if v := strings.TrimSpace(p.getenv(XGetEnv)); v != "" {
 		return XGetOverride, v
 	}
-	if sum, err := hashFile(p.exePath()); err == nil && strings.EqualFold(sum, p.Pin.ExeSHA256) {
-		return XGetReady, p.exePath()
+	if art, err := p.Pin.For(p.arch()); err == nil {
+		if sum, err := hashFile(p.exePath()); err == nil && strings.EqualFold(sum, art.ExeSHA256) {
+			return XGetReady, p.exePath()
+		}
 	}
 	return XGetMissing, p.exePath()
 }
@@ -110,12 +148,9 @@ func (p *XGetProvider) Path(ctx context.Context) (string, error) {
 }
 
 func (p *XGetProvider) install(ctx context.Context) error {
-	arch := p.GOARCH
-	if arch == "" {
-		arch = runtime.GOARCH
-	}
-	if arch != "amd64" {
-		return fmt.Errorf("no pinned xget for %s", arch)
+	art, err := p.Pin.For(p.arch())
+	if err != nil {
+		return fmt.Errorf("xget: %w", err)
 	}
 	if err := os.MkdirAll(p.Dir, 0o750); err != nil {
 		return err
@@ -141,15 +176,15 @@ func (p *XGetProvider) install(ctx context.Context) error {
 			return fetchSource(ctx, http.DefaultClient, url, dst)
 		}
 	}
-	if err := fetch(ctx, p.Pin.URL, io.MultiWriter(zf, h)); err != nil {
+	if err := fetch(ctx, art.URL, io.MultiWriter(zf, h)); err != nil {
 		_ = zf.Close()
 		return err
 	}
 	if err := zf.Close(); err != nil {
 		return err
 	}
-	if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, p.Pin.ZipSHA256) {
-		return fmt.Errorf("archive sha256 mismatch: pinned %s, downloaded %s", p.Pin.ZipSHA256, got)
+	if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, art.ZipSHA256) {
+		return fmt.Errorf("archive sha256 mismatch: pinned %s, downloaded %s", art.ZipSHA256, got)
 	}
 
 	zr, err := zip.OpenReader(zf.Name())
@@ -189,8 +224,8 @@ func (p *XGetProvider) install(ctx context.Context) error {
 	if n > maxXGetBytes {
 		return errors.New("xget.exe in the archive is implausibly large")
 	}
-	if got := hex.EncodeToString(eh.Sum(nil)); !strings.EqualFold(got, p.Pin.ExeSHA256) {
-		return fmt.Errorf("xget.exe sha256 mismatch: pinned %s, extracted %s", p.Pin.ExeSHA256, got)
+	if got := hex.EncodeToString(eh.Sum(nil)); !strings.EqualFold(got, art.ExeSHA256) {
+		return fmt.Errorf("xget.exe sha256 mismatch: pinned %s, extracted %s", art.ExeSHA256, got)
 	}
 
 	dest := p.exePath()

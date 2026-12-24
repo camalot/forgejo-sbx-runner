@@ -11,7 +11,8 @@ sbx-runner config init --forgejo.instance https://forgejo.example --sandbox.netw
 sbx-runner config init --output C:\ProgramData\sbx-runner\sbx-runner.yml
 ```
 
-The file is written to `./sbx-runner.yml` unless `--output` (`-o`) is given;
+The file is written to `~/.config/forgejo/sbx-runner.yml` (that literal path, under
+`%USERPROFILE%` on Windows, not `%AppData%`) unless `--output` (`-o`) is given;
 missing parent directories are created. An existing file is never replaced
 unless `--force` is passed. Without `--forgejo.instance` the file is still
 written, with that key commented out, and a note is printed; set it before
@@ -49,7 +50,7 @@ an existing config file or environment variables.
 ## Loading
 
 `sbx-runner` reads `sbx-runner.yml` from the current directory, then from
-`<user config directory>/sbx-runner/`. Use `--config` to select a specific
+`~/.config/forgejo/`, then `~/.config/sbx-runner/`. Use `--config` to select a specific
 file. Environment variables use the `SBX_RUNNER_` prefix, with nested keys
 separated by underscores (for example, `SBX_RUNNER_FORGEJO_INSTANCE`).
 Command-line flags take precedence over environment variables and the file.
