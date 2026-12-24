@@ -11,6 +11,12 @@ on:
 
 permissions: {}
 
+env:
+  # git-cliff does not support SHA-256 git repositories yet, so changelog generation is off.
+  # Set to "true" once it does: regenerates CHANGELOG.md, commits it, and uses it for the release notes.
+  # When off, goreleaser's built-in changelog (`changelog:` in .goreleaser.yaml) writes the release notes.
+  GIT_CLIFF_ENABLED: "false"
+
 jobs:
   version:
     permissions:
@@ -25,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 0 # goreleaser's changelog needs full history
+          fetch-depth: 0 # version lookup needs tags/full history
           persist-credentials: false
 
       - name: Determine next version
@@ -75,6 +81,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
       - uses: camalot/xget-action@v1.4.2
+        if: ${{ env.GIT_CLIFF_ENABLED == 'true' }}
         with:
           token: ${{ github.token }}
           package: orhun/git-cliff
@@ -87,24 +94,30 @@ jobs:
         run: |
           set -euo pipefail
 
-          # write outside the repo so the untracked file doesn't trip goreleaser's dirty-git check
-          git-cliff --config cliff.toml --github-token "${GH_TOKEN}" --unreleased --tag "${GC_TAG}" --prepend CHANGELOG.md --output "${RUNNER_TEMP}/RELEASE_NOTES.md"
+          if [[ "${GIT_CLIFF_ENABLED}" == "true" ]]; then
+            # write outside the repo so the untracked file doesn't trip goreleaser's dirty-git check
+            git-cliff --config cliff.toml --github-token "${GH_TOKEN}" --unreleased --tag "${GC_TAG}" --prepend CHANGELOG.md --output "${RUNNER_TEMP}/RELEASE_NOTES.md"
 
-          echo "### Release Notes for ${GC_TAG}" >> "$GITHUB_STEP_SUMMARY"
-          cat "${RUNNER_TEMP}/RELEASE_NOTES.md" >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo "### Release Notes for ${GC_TAG}"
+              cat "${RUNNER_TEMP}/RELEASE_NOTES.md"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
           if [[ "${DRY_RUN}" == "true" ]]; then
             # goreleaser reads the tag via git, so it needs a local tag even though nothing is pushed
             echo "Dry run: creating local-only tag ${GC_TAG} for goreleaser (not pushing)"
-            git tag -a "${GC_TAG}" -m "docs: update changelog for ${GC_TAG}"
+            git tag -a "${GC_TAG}" -m "Release ${GC_TAG}"
             exit 0
           fi
 
-          git add CHANGELOG.md
-          git commit -m "docs: update changelog for ${GC_TAG}"
-          echo "CHANGELOG_COMMIT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          git push origin HEAD
-          git tag -a "${GC_TAG}" -m "docs: update changelog for ${GC_TAG}"
+          if [[ "${GIT_CLIFF_ENABLED}" == "true" ]]; then
+            git add CHANGELOG.md
+            git commit -m "docs: update changelog for ${GC_TAG}"
+            echo "CHANGELOG_COMMIT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+            git push origin HEAD
+          fi
+          git tag -a "${GC_TAG}" -m "Release ${GC_TAG}"
           git push origin "${GC_TAG}"
         env:
           GH_TOKEN: ${{ github.token }}
@@ -118,7 +131,11 @@ jobs:
         id: goreleaser-args
         shell: bash
         run: |
-          args="release --clean --release-notes ${RUNNER_TEMP}/RELEASE_NOTES.md"
+          args="release --clean"
+
+          if [[ "${GIT_CLIFF_ENABLED}" == "true" ]]; then
+            args+=" --release-notes ${RUNNER_TEMP}/RELEASE_NOTES.md"
+          fi
 
           if [[ "${DRY_RUN}" == "true" ]]; then
             args+=" --skip=validate,announce,sign"
@@ -148,6 +165,7 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: packaging-manifests
+          retention-days: 7
           path: |
             dist/scoop/**
             dist/checksums.txt
