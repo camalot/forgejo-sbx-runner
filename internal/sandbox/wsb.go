@@ -32,6 +32,9 @@ type WSBOptions struct {
 	StopInterval  time.Duration // wait between checks that a stopped sandbox is gone; default 500ms
 	// Run executes wsb with args. Tests replace it; the default runs Exe.
 	Run func(ctx context.Context, args ...string) (RunResult, error)
+	// Reaper finds and ends leftover Windows Sandbox server processes of the
+	// current account. Tests replace it; the default uses the process list.
+	Reaper ServerReaper
 }
 
 // RunResult is the outcome of one wsb.exe invocation that ran to completion.
@@ -46,11 +49,14 @@ type WSB struct {
 	run           func(ctx context.Context, args ...string) (RunResult, error)
 	readyInterval time.Duration
 	stopInterval  time.Duration
+	reaper        ServerReaper
+	onReap        func(pids []int)
 }
 
 var (
-	_ Driver = (*WSB)(nil)
-	_ Lister = (*WSB)(nil)
+	_ Driver       = (*WSB)(nil)
+	_ Lister       = (*WSB)(nil)
+	_ ServerReaper = (*WSB)(nil)
 )
 
 // NewWSB returns a Driver backed by wsb.exe.
@@ -67,7 +73,10 @@ func NewWSB(opt WSBOptions) *WSB {
 	if opt.Run == nil {
 		opt.Run = osRunner(opt.Exe)
 	}
-	return &WSB{run: opt.Run, readyInterval: opt.ReadyInterval, stopInterval: opt.StopInterval}
+	if opt.Reaper == nil {
+		opt.Reaper = newOSReaper()
+	}
+	return &WSB{run: opt.Run, readyInterval: opt.ReadyInterval, stopInterval: opt.StopInterval, reaper: opt.Reaper}
 }
 
 // osRunner runs exe as a child process. A non-zero exit is a result, not an
@@ -184,6 +193,19 @@ func (d *WSB) Start(ctx context.Context, spec Spec) (Handle, error) {
 			if code == wsbExitBusy {
 				return Handle{}, fmt.Errorf("%w: %w", ErrBusy, err)
 			}
+			// A leftover server process makes every start fail. If we can end
+			// one, try once more; a second refusal is final.
+			if d.reapAfterRefusal(ctx) {
+				res, err = d.wsb(ctx, "start", "--config", spec.ConfigXML)
+				if err != nil {
+					// The failed attempt can leave a server of its own behind.
+					d.reapAfterRefusal(ctx)
+				}
+			}
+		}
+	}
+	if err != nil {
+		if _, ok := exitCodeOf(err); ok {
 			return Handle{}, err
 		}
 		// wsb was killed or failed to report (for example the boot timeout hit
@@ -282,3 +304,40 @@ func (d *WSB) Stop(ctx context.Context, h Handle) error {
 		}
 	}
 }
+
+// Servers implements ServerReaper.
+func (d *WSB) Servers(ctx context.Context) ([]int, error) { return d.reaper.Servers(ctx) }
+
+// Kill implements ServerReaper.
+func (d *WSB) Kill(ctx context.Context, pid int) error { return d.reaper.Kill(ctx, pid) }
+
+// reapAfterRefusal ends leftover server processes after `wsb start` refused,
+// and reports whether it ended any. It only acts when `wsb list` shows no
+// sandbox: with one running, the server belongs to it. Errors are not fatal;
+// the caller still has wsb's own error to report.
+func (d *WSB) reapAfterRefusal(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	ids, err := d.list(ctx)
+	if err != nil || len(ids) > 0 {
+		return false
+	}
+	pids, err := d.reaper.Servers(ctx)
+	if err != nil {
+		return false
+	}
+	var ended []int
+	for _, pid := range pids {
+		if d.reaper.Kill(ctx, pid) == nil {
+			ended = append(ended, pid)
+		}
+	}
+	if len(ended) > 0 && d.onReap != nil {
+		d.onReap(ended)
+	}
+	return len(ended) > 0
+}
+
+// OnReap sets a function called with the process ids each time a refused start
+// leads to ending leftover server processes. Call it before the driver is used.
+func (d *WSB) OnReap(fn func(pids []int)) { d.onReap = fn }

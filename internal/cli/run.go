@@ -152,6 +152,11 @@ func runSupervisor(ctx context.Context, a *app, logOut io.Writer, opts runOption
 		return err
 	}
 	drv := a.newDriver(cfg)
+	if h, ok := drv.(interface{ OnReap(func([]int)) }); ok {
+		h.OnReap(func(pids []int) {
+			log.Warn("ended leftover Windows Sandbox server processes after a refused start", "pids", pids)
+		})
+	}
 
 	// Serve health before the first cycle so a port that is already taken fails now.
 	// These keep going through the teardown after a stop request, so they do not end with ctx.

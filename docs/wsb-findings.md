@@ -143,6 +143,68 @@ internet, so the open question about `Default` is resolved.
   size, because it reads the directory entry. A missing file gave `ErrNotExist`. So "exists" is visible even where the
   contents are not.
 
+## Run from a Scheduled Task as a service account (observed 2026-12-24, one host)
+
+Two separate problems showed up on the first real host, with the Scheduled Task running as the local account
+`sbx-runner`. The task used logon type Password with least privilege, which is a **batch logon (type 4) in
+session 0**. Everything below was seen on one host (Windows 11 Pro, build 26320, Windows Sandbox package
+0.8.114.0) and has not been reproduced elsewhere.
+
+### Timeline
+
+- **4:56:52 PM:** a task cycle booted a sandbox in 1.8 s and the bootstrap started installing tools. This is the
+  only `wsb start` from the batch logon that ever worked. The account had an open RDP session at the time; why this
+  one worked is not explained.
+- **4:57:10 PM:** the sandbox died mid-bootstrap (Hyper-V VmSwitch NIC disconnect; `wsb exec` failed with a gRPC
+  "response ended prematurely"; `wsb stop` then said the ID was not found). The operator signed the account out on
+  purpose (event 4647 at 4:57:15), so the death is consistent with the logoff. Whether the sandbox was tied to that
+  interactive session even though the task started it is not established.
+- **Afterwards,** every `wsb start` from the task failed, first with `0x8000401A` ("the configured identity is
+  incorrect"), then `0x80070005` (E_ACCESSDENIED), including with a new RDP session of the account open (session
+  5, active from 5:04 PM).
+- `wsb.exe` is an app execution alias under the account's profile. It was "not found in %PATH%" until that account
+  had signed in once.
+
+### Problem 1: a stale `WindowsSandboxServer.exe` blocks `wsb start`
+
+A `WindowsSandboxServer.exe` owned by `sbx-runner` was left running in session 0 after the 4:57 teardown. While it
+was alive, `wsb start` failed with `0x80070005` from the task **and** from an interactive `doctor --smoke`. Each
+failed start from the task left another server behind, so killing one while the task kept retrying changed nothing.
+With the task stopped and the leftover server killed, the interactive `doctor --smoke` passed at once ("booted a
+sandbox, ran a command as SYSTEM and stopped it in 2s"), with no reboot, group change or DCOM change.
+
+An **idle** server with no sandbox is normal: one was running right after a successful smoke test, and a start
+works with it present. So a server's presence does not mean it is stale; only a refused start does. The runner
+therefore ends the account's servers only after a refused `wsb start` that happens with an empty `wsb list`, then
+retries once (`internal/sandbox`).
+
+### Problem 2: `wsb start` fails from a batch logon even with no stale server
+
+With the reaper deployed, the task (batch logon) failed every cycle with `0x80070005` although each refused start
+was followed by ending the server and retrying (a new server appeared and was ended each time, and the retry still
+failed). The same account's interactive `doctor --smoke` passed in the same minutes, and an RDP session of that
+account (session 5) was active the whole time.
+
+A temporary Scheduled Task, run as `ZANNAH\sbx-runner` with logon type **Interactive** ("run only when the user is
+logged on", no password), executed `doctor --smoke` once and **passed** ("booted a sandbox, ran a command as SYSTEM
+and stopped it in 2s"). The temporary task was deleted afterwards.
+
+So on this host the logon type decides it: interactive logon works, batch logon fails with E_ACCESSDENIED. This is
+the most likely explanation but is **not proven**: the batch logon was only tested through the real task, not in
+isolation, and the one early success from a batch logon is unexplained. The DCOM 10016 entries for
+`Windows.Internal.Security.Isolation.VMOptions` (Local Activation denied, logged on each failed attempt) fit a
+batch-session activation failure but were not shown to be the cause.
+
+**Consequence:** this contradicts D2 in DESIGN.md ("no login session needed"). A task that must work needs an
+interactive logon type, which needs the account to have a logged-on session. How to provide one on a headless host
+(auto-logon, a kept session, another launcher) is undecided.
+
+### Open
+
+- Whether a sandbox survives the session being locked or disconnected, as opposed to logged off.
+- Why the 4:56:52 start worked from the batch logon.
+- Whether a stale server can be told apart from an idle one without a refused start.
+
 ## Summary of exit codes
 
 | Command | Condition | `wsb.exe` exit | Output |

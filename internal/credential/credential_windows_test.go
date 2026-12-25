@@ -107,3 +107,17 @@ func TestEmptySecretIsRejected(t *testing.T) {
 		t.Fatal("expected an error")
 	}
 }
+
+func TestSaveGrantsTheServiceAccountAccess(t *testing.T) {
+	s := NewStore(filepath.Join(t.TempDir(), "creds")).WithAccess(winacl.Grant{SID: "S-1-5-32-545", Rights: winacl.Read}) // BUILTIN\Users
+	if err := s.Save(ForgejoToken, []byte("tok-0123456789abcdef")); err != nil {
+		t.Fatal(err)
+	}
+	acl, err := winacl.Describe(s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`(?i)users`).MatchString(acl) {
+		t.Errorf("the extra account was not granted access: %s", acl)
+	}
+}

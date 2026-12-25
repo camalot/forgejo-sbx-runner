@@ -14,6 +14,7 @@ import (
 	"github.com/camalot/forgejo-sbx-runner/internal/launcher"
 	"github.com/camalot/forgejo-sbx-runner/internal/provision"
 	"github.com/camalot/forgejo-sbx-runner/internal/sandbox"
+	"github.com/camalot/forgejo-sbx-runner/internal/winacl"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -79,6 +80,9 @@ type app struct {
 	executable func() (string, error)
 	// lookPath finds programs for doctor; nil searches PATH.
 	lookPath func(name string) (string, error)
+	// serviceGrants gives the account sbx-runner runs as (--user) access to what this
+	// command creates, when that is not the current account.
+	serviceGrants []winacl.Grant
 	// describeACL prints a path's ACL for the readiness checks; nil uses icacls.
 	describeACL func(path string) (string, error)
 }
@@ -128,7 +132,27 @@ func (a *app) source() provision.Updater {
 
 // xget returns the provider of the pinned xget for this host's data directory.
 func (a *app) xget() *provision.XGetProvider {
-	return provision.NewXGetProvider(a.cfg.BinDir())
+	p := provision.NewXGetProvider(a.cfg.BinDir())
+	p.Extra = a.serviceGrants
+	return p
+}
+
+// grantServiceUser resolves --user (the account sbx-runner runs as) so that
+// what this command writes is also readable by it. An empty user, or the
+// current account, adds nothing.
+func (a *app) grantServiceUser(user string) error {
+	if strings.TrimSpace(user) == "" {
+		return nil
+	}
+	sid, err := a.sidOf(user)
+	if err != nil {
+		return err
+	}
+	if me, err := a.ownSID(); err == nil && strings.EqualFold(me, sid) {
+		return nil
+	}
+	a.serviceGrants = []winacl.Grant{{SID: sid, Rights: winacl.Full}}
+	return nil
 }
 
 // sandboxDriver is a sandbox backend that can also be listed, as cleanup and

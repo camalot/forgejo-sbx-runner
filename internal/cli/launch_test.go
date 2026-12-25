@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/camalot/forgejo-sbx-runner/internal/config"
+	"github.com/camalot/forgejo-sbx-runner/internal/doctor"
 	"github.com/camalot/forgejo-sbx-runner/internal/launcher"
 )
 
@@ -500,3 +501,52 @@ func TestEveryVerbExistsOnBothCommands(t *testing.T) {
 }
 
 func mkdir(p string) error { return os.MkdirAll(p, 0o750) }
+
+func TestGrantServiceUser(t *testing.T) {
+	const adminSID, runnerSID = "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002"
+	a := &app{
+		accountSID: func(account string) (string, error) {
+			switch account {
+			case `.\sbx-runner`:
+				return runnerSID, nil
+			case `.\admin`:
+				return adminSID, nil
+			}
+			return "", errors.New("no such account")
+		},
+		currentSID: func() (string, error) { return adminSID, nil },
+	}
+	if err := a.grantServiceUser(""); err != nil || len(a.serviceGrants) != 0 {
+		t.Errorf("no --user: grants = %v, err = %v; want none", a.serviceGrants, err)
+	}
+	if err := a.grantServiceUser(`.\admin`); err != nil || len(a.serviceGrants) != 0 {
+		t.Errorf("--user is the current account: grants = %v, err = %v; want none", a.serviceGrants, err)
+	}
+	if err := a.grantServiceUser(`.\sbx-runner`); err != nil || len(a.serviceGrants) != 1 || a.serviceGrants[0].SID != runnerSID {
+		t.Errorf("other account: grants = %v, err = %v; want one for %s", a.serviceGrants, err, runnerSID)
+	}
+	if err := a.grantServiceUser(`.\nobody`); err == nil {
+		t.Error("an unknown account must be an error")
+	}
+}
+
+func TestDoctorNoticeWithoutUser(t *testing.T) {
+	a := &app{}
+	_, notice := a.doctorChecks(doctor.Env{}, "")
+	for _, want := range []string{"--user", "reconfigure", "register --user", "tools sync --user"} {
+		if !strings.Contains(notice, want) {
+			t.Errorf("notice %q should mention %q", notice, want)
+		}
+	}
+	a = &app{
+		accountSID: func(string) (string, error) { return "S-1-5-21-1-2-3-1002", nil },
+		currentSID: func() (string, error) { return "S-1-5-21-1-2-3-1001", nil },
+	}
+	if _, notice := a.doctorChecks(doctor.Env{}, `.\sbx-runner`); !strings.Contains(notice, "belong to") {
+		t.Errorf("a different --user should say what was not checked: %q", notice)
+	}
+	a.currentSID = func() (string, error) { return "S-1-5-21-1-2-3-1002", nil }
+	if _, notice := a.doctorChecks(doctor.Env{}, `.\sbx-runner`); notice != "" {
+		t.Errorf("--user is the current account: notice = %q, want none", notice)
+	}
+}

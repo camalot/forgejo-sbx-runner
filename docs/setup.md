@@ -183,9 +183,13 @@ wsb stop --raw --id $id
 
 The first-run behaviour has not been tested with the service account.
 
-Every setup command in steps 7–9 must run as `sbx-runner`. The credential store
+Every setup command in steps 7–9 should run as `sbx-runner`. The credential store
 and the tool cache are readable only by the account that wrote them, so a
-command run as another user would leave the service unable to read them.
+command run as another user would leave the service unable to read them. If you
+cannot sign in as `sbx-runner`, run `register` and `tools sync` from your own
+(administrator) account with `--user .\sbx-runner`: that also grants the service
+account access. `--user` is optional, but recommended in that case; without it
+you will have to run the commands again as `sbx-runner`.
 
 ### 7. Create the configuration file
 
@@ -276,6 +280,9 @@ GitHub can point `SBX_RUNNER_XGET` at an xget executable it trusts instead.
 sbx-runner --config C:\ProgramData\sbx-runner\sbx-runner.yml tools sync
 ```
 
+From another account, add `--user .\sbx-runner` so the service account can read
+the cache and `bin\`.
+
 Run it again whenever you change `tools.yml`. Files that already match their
 hash are not downloaded again. A hash mismatch stops the command and leaves
 nothing in the cache for that tool. `tools list` shows what is cached.
@@ -309,6 +316,9 @@ The command:
    runners at the scope you chose. It leaves nothing behind when it succeeds.
 3. Stores the token, encrypted with DPAPI, under
    `C:\ProgramData\sbx-runner\credentials`.
+
+From another account, add `--user .\sbx-runner` so the service account can read
+the stored token.
 
 A successful run prints `Verified` and `Stored`. Then delete the plain-text
 token file immediately:
@@ -469,9 +479,10 @@ healthy and 503 otherwise.
 
 sbx-runner restricts the folders it creates itself:
 
-- `credentials\` allows only the account that ran `register` and SYSTEM.
-- `toolcache\` allows only the account that ran `tools sync` and SYSTEM
-  (read-only for SYSTEM).
+- `credentials\` allows only the account that ran `register`, SYSTEM and the
+  `--user` account, if given.
+- `toolcache\` allows only the account that ran `tools sync`, the `--user`
+  account if given, and SYSTEM (read-only for SYSTEM).
 - `bin\` (the pinned xget) has the same restriction as `toolcache\`.
 - Each run directory under `runs\` allows only the same account and SYSTEM.
 
@@ -504,11 +515,13 @@ administrator in the guest.
 | `install xget ...` fails | no route to GitHub, or the download does not match the pinned hash | fix network access, or set `SBX_RUNNER_XGET` to an xget you trust |
 | `sha256 mismatch` | the file differs from the hash in `tools.yml` | re-download from the publisher, check the checksum, and correct the hash |
 | `0x80070002` when starting the sandbox | a mapped folder does not exist | create the folder, or remove the mapping |
+| `wsb start` fails with `0x80070005` (E_ACCESSDENIED) even though `wsb list` works | a leftover `WindowsSandboxServer.exe` of that account from an earlier sandbox that died | the runner ends that account's `WindowsSandboxServer.exe` processes and retries once by itself (observed on one host; see docs/wsb-findings.md). An idle server with no sandbox is normal and is left alone |
 | `CO_E_APPSINGLEUSE` (exit 246) | another sandbox is running | run `sbx-runner cleanup` (or `wsb list --raw` and `wsb stop --id <id>`) |
 | `this needs an elevated prompt` | `schedule` or `service` was run without elevation | start the terminal with "Run as administrator" |
 | `0x8007052E` or `0x80070569` in `schedule status`, or `service start` fails with a logon error | wrong password, or the account lacks the "Log on as a batch job" / "Log on as a service" right | grant the right in `secpol.msc`, or unregister and register again with the right password |
 | `[WARN] logon-right` in the `register` or `start` output | the account was not found to hold "Log on as a batch job" (task) or "Log on as a service" (service), or is denied it, or the policy could not be read without an elevated prompt | grant it in `secpol.msc` > Local Policies > User Rights Assignment, or ignore it if the Group Policy grants it through a domain group and the task starts |
-| `[WARN] api-token-file` or `tool-cache-files` in the `register` or `start` output | you are in an administrator shell, which cannot decrypt another account's token or check its tool cache | run `sbx-runner doctor` as the service account |
+| `[WARN] api-token-file` or `tool-cache-files` in the `register` or `start` output | you are in an administrator shell, which cannot decrypt another account's token or check its tool cache | run `sbx-runner doctor` as the service account, or `sbx-runner doctor --user .\sbx-runner` |
+| `run failed ... read credential: ... Access is denied` or `cannot write the health file ... Access is denied` | `register` or `tools sync` was run as another account without `--user`, so the service account cannot read `credentials\`, `toolcache\` or `bin\` | run `register --user .\sbx-runner` and `tools sync --user .\sbx-runner` again from the account that ran them (or as `sbx-runner`) |
 | `another sbx-runner run is already active` | a second `run` was started while one is running | expected; `health` and `schedule status` show the first one |
 | `listen for health checks on ...` | `health.listen` is already in use | choose another port |
 | `bootstrap failed: network policy: could not resolve '<name>'` in the run output | a name in `sandbox.allow_hosts` (or the Forgejo host) does not resolve inside the sandbox | fix the name, use its IP address, or remove it |

@@ -24,7 +24,9 @@ type CleanupResult struct {
 }
 
 // Empty reports whether there was nothing to clean.
-func (r CleanupResult) Empty() bool { return len(r.Sandboxes) == 0 && len(r.RunDirs) == 0 }
+func (r CleanupResult) Empty() bool {
+	return len(r.Sandboxes) == 0 && len(r.RunDirs) == 0
+}
 
 // Cleanup stops every running sandbox, then deletes leftover run directories
 // (which hold single-use tokens). Windows Sandbox allows one instance per

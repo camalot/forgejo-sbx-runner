@@ -52,7 +52,10 @@ func newProvisionToolsCommand(a *app) *cobra.Command {
 }
 
 func newToolsSyncCommand(a *app, use string) *cobra.Command {
-	var profiles []string
+	var (
+		profiles []string
+		user     string
+	)
 
 	cmd := &cobra.Command{
 		Use:   use,
@@ -61,10 +64,15 @@ func newToolsSyncCommand(a *app, use string) *cobra.Command {
 			"each file's SHA-256 against the manifest. Files already in the cache that match are not\n" +
 			"downloaded again. The cache is shared read-only with each sandbox at C:\\sbx\\tools.\n\n" +
 			"Tools with a winget or xget source are fetched by running those programs on this host.\n\n" +
-			"Profiles default to tools.profiles from the configuration.",
+			"Profiles default to tools.profiles from the configuration.\n\n" +
+			"The cache is readable only by the account that runs this command (and SYSTEM). If " + appName + " will run as\n" +
+			"a different account, pass --user so that account can read it; otherwise run this as that account.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := a.cfg
+			if err := a.grantServiceUser(user); err != nil {
+				return err
+			}
 			if len(profiles) == 0 {
 				profiles = cfg.Tools.Profiles
 			}
@@ -87,7 +95,7 @@ func newToolsSyncCommand(a *app, use string) *cobra.Command {
 			if err := os.MkdirAll(cache, 0o750); err != nil {
 				return fmt.Errorf("create tool cache: %w", err)
 			}
-			if err := provision.ProtectToolCache(cache, nil); err != nil {
+			if err := provision.ProtectToolCache(cache, nil, a.serviceGrants...); err != nil {
 				return err
 			}
 
@@ -107,6 +115,7 @@ func newToolsSyncCommand(a *app, use string) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringSliceVar(&profiles, "profile", nil, "manifest profile to sync (repeatable); default: tools.profiles")
+	cmd.Flags().StringVar(&user, "user", "", "the account "+appName+" runs as, as .\\name or DOMAIN\\name; it is given access to the tool cache and xget (recommended when not running this as that account)")
 	return cmd
 }
 

@@ -344,7 +344,7 @@ func removeAll(dir string) error {
 // ProtectToolCache limits the tool cache to this account (full control) and
 // SYSTEM (read), so other local users cannot plant files the guest would
 // install. Pass nil to use icacls.
-func ProtectToolCache(dir string, p Permissions) error {
+func ProtectToolCache(dir string, p Permissions, extra ...winacl.Grant) error {
 	if p == nil {
 		p = icaclsPermissions{}
 	}
@@ -352,10 +352,11 @@ func ProtectToolCache(dir string, p Permissions) error {
 	if err != nil {
 		return fmt.Errorf("find current user: %w", err)
 	}
-	if err := p.Reset(dir, true,
-		winacl.Grant{SID: me, Rights: winacl.Full},
-		winacl.Grant{SID: winacl.SIDSystem, Rights: winacl.ReadExecute},
-	); err != nil {
+	grants := append([]winacl.Grant{
+		{SID: me, Rights: winacl.Full},
+		{SID: winacl.SIDSystem, Rights: winacl.ReadExecute},
+	}, extra...)
+	if err := p.Reset(dir, true, grants...); err != nil {
 		return fmt.Errorf("restrict tool cache: %w", err)
 	}
 	return nil

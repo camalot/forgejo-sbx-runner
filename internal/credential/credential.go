@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 
 	"github.com/camalot/forgejo-sbx-runner/internal/winacl"
 )
@@ -25,7 +26,16 @@ var validName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 // Store keeps encrypted secrets as files in one directory.
 type Store struct {
-	dir string
+	dir   string
+	extra []winacl.Grant
+}
+
+// WithAccess returns a Store that also grants these principals access to the
+// directory on Save, for a secret written by one account and read by another.
+func (s *Store) WithAccess(grants ...winacl.Grant) *Store {
+	c := *s
+	c.extra = append(slices.Clone(s.extra), grants...)
+	return &c
 }
 
 // NewStore returns a Store rooted at dir. The directory is created, and its
@@ -65,10 +75,11 @@ func (s *Store) Save(name string, secret []byte) error {
 	if err != nil {
 		return fmt.Errorf("find current user: %w", err)
 	}
-	if err := winacl.Reset(s.dir, true,
-		winacl.Grant{SID: me, Rights: winacl.Full},
-		winacl.Grant{SID: winacl.SIDSystem, Rights: winacl.Full},
-	); err != nil {
+	grants := append([]winacl.Grant{
+		{SID: me, Rights: winacl.Full},
+		{SID: winacl.SIDSystem, Rights: winacl.Full},
+	}, s.extra...)
+	if err := winacl.Reset(s.dir, true, grants...); err != nil {
 		return fmt.Errorf("restrict credential directory: %w", err)
 	}
 

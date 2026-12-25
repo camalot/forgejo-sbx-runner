@@ -21,6 +21,7 @@ func newRegisterCommand(a *app) *cobra.Command {
 		tokenFile  string
 		tokenStdin bool
 		skipVerify bool
+		user       string
 	)
 
 	cmd := &cobra.Command{
@@ -32,13 +33,19 @@ func newRegisterCommand(a *app) *cobra.Command {
 			"to remove any that is left over.\n\n" +
 			"The token is an API token, not a runner registration token, and it needs permission to manage\n" +
 			"runners at forgejo.scope. To avoid leaking it through process listings and shell history it is\n" +
-			"read from a file or standard input, never from a flag.",
+			"read from a file or standard input, never from a flag.\n\n" +
+			"The token is readable only by the account that runs this command (and SYSTEM). If " + appName + " will run as a\n" +
+			"different account (the usual case: an administrator registers, a service account runs), pass --user\n" +
+			"so that account can read it; otherwise run this command as that account.",
 		Example: "  " + appName + " register --token-file C:\\secure\\forgejo-token.txt\n" +
 			"  Get-Content token.txt | " + appName + " register --token-stdin",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg := a.cfg
 			if err := cfg.ValidateForRun(); err != nil {
+				return err
+			}
+			if err := a.grantServiceUser(user); err != nil {
 				return err
 			}
 			token, err := readToken(cmd.InOrStdin(), tokenFile, tokenStdin)
@@ -67,7 +74,7 @@ func newRegisterCommand(a *app) *cobra.Command {
 				_, _ = fmt.Fprintf(out, "Verified: the token can create and delete runners at scope %s.\n", describeScope(cfg))
 			}
 
-			store := credential.NewStore(cfg.CredentialDir())
+			store := credential.NewStore(cfg.CredentialDir()).WithAccess(a.serviceGrants...)
 			if err := store.Save(credential.ForgejoToken, []byte(token)); err != nil {
 				return fmt.Errorf("store the API token: %w", err)
 			}
@@ -79,6 +86,7 @@ func newRegisterCommand(a *app) *cobra.Command {
 	f := cmd.Flags()
 	f.StringVar(&tokenFile, "token-file", "", "read the API token from this file")
 	f.BoolVar(&tokenStdin, "token-stdin", false, "read the API token from standard input")
+	f.StringVar(&user, "user", "", "the account "+appName+" runs as, as .\\name or DOMAIN\\name; it is given access to the stored token (recommended when not running this as that account)")
 	f.BoolVar(&skipVerify, "skip-verify", false, "store the token without creating and deleting a test runner")
 	return cmd
 }

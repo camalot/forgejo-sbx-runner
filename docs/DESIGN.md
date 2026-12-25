@@ -41,7 +41,7 @@ boot-triggered scheduled task running `forgejo-runner daemon`.
 A **build pipeline, not a fork**. It checks out an official runner tag from
 `code.forgejo.org/forgejo/runner`, applies `patches/Windows/*.patch` (only
 touches a test file, `act/container/docker/cli_test.go`), cross-compiles
-(`windows/amd64|386|arm64`) and publishes GitHub releases. Binaries are
+(`windows/amd64|386|arm64`; this is the upstream runner, not our build) and publishes GitHub releases. Binaries are
 functionally the upstream runner. **Conclusion: we get the runner binary from
 here (or build upstream ourselves); nothing to fork.**
 
@@ -260,7 +260,7 @@ free disk on `Q:`.
 | Persistence | None; guest disk discarded. Only the optional `cache\` share persists — treat as untrusted (key by repo, no executables auto-run from it). |
 | Share abuse | Guest admin can read RO shares: nothing sensitive may be placed in `tools\`/`in\` besides the single-use token. |
 | Platform | Windows Sandbox is a lightweight Hyper-V VM; Microsoft does not claim it as a hard security boundary for malware. Acceptable for CI of trusted-ish repos; **do not** use for untrusted fork PRs without further review. |
-| Host service account | Runs as a dedicated local service account, no login session needed (D2); least privilege that lets `wsb` run (§13 item 4, spike 1/2). |
+| Host service account | Runs as a dedicated local service account, no login session needed (D2; **contradicted on the first real host**, where a batch logon failed and an interactive one worked, see wsb-findings.md); least privilege that lets `wsb` run (§13 item 4, spike 1/2). |
 
 ## 8. Guest environment and bootstrap
 
@@ -301,7 +301,7 @@ manifest edit, not a code change.
   An optional `arm64:` block overrides `source`, `sha256`, `file`, `install` and
   `path_add` on arm64 hosts (the guest has the host's architecture; `arch:` lists
   architectures the base values also serve). A selected tool with no build for the host
-  fails with the tool's name. Per-architecture values are not yet tested on a real arm64 host.
+  fails with the tool's name. Per-architecture values are not yet tested on a real arm64 host. Releases are built for amd64 only (arm64 is shelved: `.goreleaser.yaml` lists only `amd64`).
 - `sbx-runner tools sync` downloads each source once, **verifies the
   SHA-256**, and stores it in a host `toolcache\` folder (never re-downloaded
   per job). That folder is mapped **read-only** into the guest as `tools\`.

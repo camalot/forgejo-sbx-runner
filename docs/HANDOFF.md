@@ -6,7 +6,7 @@ building and why, and this file says where we are. **Update it at the end of
 every working session and whenever a decision, a blocker or the next step
 changes.** Keep it short; delete what is no longer true instead of appending.
 
-Last updated: 2026-12-24 (config default moved to ~/.config/forgejo/sbx-runner.yml; release workflow git-cliff flag off; scope trimmed; Prometheus metrics, orphaned-runner cleanup, the restricted network policy and the readiness-gate warnings built)
+Last updated: 2026-12-24 (stale WindowsSandboxServer.exe cleanup; arm64 release build shelved; config default moved to ~/.config/forgejo/sbx-runner.yml; release workflow git-cliff flag off; scope trimmed; Prometheus metrics, orphaned-runner cleanup, the restricted network policy and the readiness-gate warnings built)
 
 ## Where we are
 
@@ -146,6 +146,23 @@ The full scope, with item ids (V, C, D), is DESIGN.md §16. In order:
 - To move to a newer xget, edit `DefaultXGetPin` in `internal/provision/xget.go`:
   version, then for each of amd64 and arm64 the URL, the archive's SHA-256 (from
   the release's `checksums.txt`) and the SHA-256 of the `xget.exe` inside it. `tools update` does not do this.
+- **Blocker (2026-12-24, real host, decision needed):** `wsb start` fails with `0x80070005` from the task's batch
+  logon (session 0, logon type Password) every cycle, but passes from an interactive session and from a temporary
+  task with logon type Interactive (run as `sbx-runner`, deleted afterwards). Most likely cause, not proven:
+  Windows Sandbox refuses a batch logon. This contradicts D2 (no login session needed). Not changed yet; options:
+  `schedule register` with an interactive logon type (needs a logged-on session: auto-logon, a kept session, or
+  another launcher). See docs/wsb-findings.md.
+- **Stale `WindowsSandboxServer.exe` (same host):** a server left after the first sandbox died (the operator
+  signed the account out on purpose) blocked every start, interactive ones too, until killed. Built: after a
+  refused `wsb start` with an empty `wsb list`, the driver ends this account's servers and retries once, and logs
+  a warning with the ids. `cleanup` does not touch servers because an idle one is normal. Seen working on the
+  host (a server was ended on each refused start), but the retry still failed there because of the batch-logon
+  problem above, so a successful recovery has not been observed.
+- `register` and `tools sync` take an optional `--user <account>` that grants the service account access to
+  `credentials\`, `toolcache\` and `bin\` when they are run from another account; `doctor --user` checks that account
+  and, without it, prints a notice. Found on the first real host (2026-12-24): register had been run as admin,
+  so the `sbx-runner` task got `Access is denied`. Not yet re-verified end to end.
+- **arm64 is shelved (2026-12-24):** GoReleaser builds windows/amd64 only. The code still supports arm64 (below), but there is no use for an arm64 build yet; re-add `arm64` to `goarch` in `.goreleaser.yaml` to ship one.
 - Tools are per-architecture: `tools.yml` entries take an `arm64:` block (and `arch:`); the host's
   architecture selects (see docs/tools.md). The default arm64 hashes were computed from the published
   downloads and are not yet tested on a real arm64 host. `wget`, `unzip` and `zip` have no arm64 build in

@@ -600,3 +600,14 @@ func TestPrepareFailsForAToolWithoutAnArm64Build(t *testing.T) {
 		t.Errorf("a failed Prepare left run directories behind: %v", entries)
 	}
 }
+
+func TestProtectToolCacheGrantsExtraAccounts(t *testing.T) {
+	perms := &fakePerms{}
+	extra := winacl.Grant{SID: "S-1-5-21-9-9-9-1002", Rights: winacl.Full}
+	if err := ProtectToolCache(t.TempDir(), perms, extra); err != nil {
+		t.Fatal(err)
+	}
+	if len(perms.calls) != 1 || len(perms.calls[0].Grants) != 3 || perms.calls[0].Grants[2] != extra {
+		t.Fatalf("grants = %+v, want this account, SYSTEM and the extra account", perms.calls)
+	}
+}

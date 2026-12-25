@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/camalot/forgejo-sbx-runner/internal/winacl"
 )
 
 // XGetEnv names the environment variable that points at an xget executable to
@@ -91,6 +93,7 @@ type XGetProvider struct {
 	Fetch   func(ctx context.Context, url string, dst io.Writer) error // default: HTTP GET
 	Protect func(dir string) error                                     // restricts Dir; default: ProtectToolCache
 	GOARCH  string                                                     // default: runtime.GOARCH
+	Extra   []winacl.Grant                                             // other accounts to give access to Dir (the service account)
 }
 
 // NewXGetProvider returns a provider installing into dir with the default pin.
@@ -157,7 +160,7 @@ func (p *XGetProvider) install(ctx context.Context) error {
 	}
 	protect := p.Protect
 	if protect == nil {
-		protect = func(d string) error { return ProtectToolCache(d, nil) }
+		protect = func(d string) error { return ProtectToolCache(d, nil, p.Extra...) }
 	}
 	if err := protect(p.Dir); err != nil {
 		return err

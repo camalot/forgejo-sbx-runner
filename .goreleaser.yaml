@@ -23,9 +23,10 @@ builds:
       - CGO_ENABLED=0
     goos:
       - windows
+    # amd64 only for now. The code supports arm64 (per-architecture tool pins), but
+    # there is no use for an arm64 build yet; add arm64 back here to ship one.
     goarch:
       - amd64
-      - arm64
     ldflags:
       - -s -w
       - -X github.com/camalot/forgejo-sbx-runner/internal/cli.version={{.Version}}
