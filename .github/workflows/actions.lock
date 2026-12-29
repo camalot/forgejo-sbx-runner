@@ -22,7 +22,7 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
         - 'anchore/sbom-action@v0.24.4'
         - 'camalot/actions@v1.9.1'
-        - 'camalot/xget-action@v1.4.2'
+        - 'camalot/xget-action@v1.4.3'
         - 'goreleaser/goreleaser-action@v7.3.0'
         - 'sigstore/cosign-installer@v4.1.4'
 dependencies:
@@ -84,9 +84,9 @@ dependencies:
         commit: 'sha1-a16ea2e0fc8c55744f7459b3a8542f1bb4e6aa54'
         owner_id: 171452
         repo_id: 1355366832
-    'camalot/xget-action@v1.4.2':
-        ref: 'v1.4.2'
-        commit: 'sha1-a16ea2e0fc8c55744f7459b3a8542f1bb4e6aa54'
+    'camalot/xget-action@v1.4.3':
+        ref: 'v1.4.3'
+        commit: 'sha1-05de5037d90a7b66253a7df512e3cbd39efde633'
         owner_id: 171452
         repo_id: 1355366832
     'crate-ci/typos@v1.53.0':

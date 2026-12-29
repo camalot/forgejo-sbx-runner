@@ -80,7 +80,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-      - uses: camalot/xget-action@v1.4.2
+      - uses: camalot/xget-action@v1.4.3
         if: ${{ env.GIT_CLIFF_ENABLED == 'true' }}
         with:
           token: ${{ github.token }}
