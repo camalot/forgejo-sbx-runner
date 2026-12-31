@@ -6,12 +6,15 @@ building and why, and this file says where we are. **Update it at the end of
 every working session and whenever a decision, a blocker or the next step
 changes.** Keep it short; delete what is no longer true instead of appending.
 
-Last updated: 2026-12-24 (stale WindowsSandboxServer.exe cleanup; arm64 release build shelved; config default moved to ~/.config/forgejo/sbx-runner.yml; release workflow git-cliff flag off; scope trimmed; Prometheus metrics, orphaned-runner cleanup, the restricted network policy and the readiness-gate warnings built)
+Last updated: 2026-12-29 (`wsb` needs an interactive session: Scheduled Task changed to interactive logon, Windows service removed)
 
 ## Where we are
 
 Phase 1 (MVP) code is complete and unit-tested; nothing has run against a real
 Forgejo job inside a real sandbox yet.
+
+**`wsb` cannot be used without an interactive session** (owner, 2026-12-29). The
+runner's account has to stay logged on.
 
 | Area | State |
 | --- | --- |
@@ -24,7 +27,7 @@ Forgejo job inside a real sandbox yet.
 | Live progress (stage logs, guest bootstrap/runner output, 30 s heartbeat) | Done, unit-tested. Not yet seen on a real run. |
 | Runner labels (`Declare`) | Done, unit-tested; verified live that a runner created this way shows its labels and `idle`. |
 | `run` preflight (config, token, tools manifest, token accepted by Forgejo) | Done, tested with fakes (DESIGN.md §15.1). `sbx-runner help` lists the setup steps. |
-| CLI: `schedule`, `service` (`register`, `unregister`, `start`, `stop`, `status`) | Built and tested with fake launchers (`internal/launcher`, `internal/cli/launch.go`; DESIGN.md §15). Read-only paths were run for real (`schedule status`, `service status`, the PowerShell objects the task is built from). **Registering, starting and stopping were never run for real**, nor under the dedicated account. |
+| CLI: `schedule` (`register`, `unregister`, `start`, `stop`, `status`) | Rebuilt 2026-12-29 for an interactive-logon task; tested with a fake PowerShell (`internal/launcher`, `internal/cli/launch.go`; DESIGN.md §15). The task objects were constructed for real but **never registered, started or stopped**. `service` was removed. |
 | `health` (health file, `health` command, `/healthz`) | Built and tested: supervisor `Observer` hook, `<data_dir>\health.json`, `sbx-runner health`, loopback `/healthz` (`health.listen`). The Windows Event Log is out of scope. |
 | Log file, single instance, graceful stop | `run --log-file` / `log.*` (rotating file), the `Global\sbx-runner-run` lock (second `run` exits 0), and the `Global\sbx-runner-stop` event that `schedule stop` uses. Named-object coordination tested across processes in one account; **not tested across two accounts**. |
 | `restricted` network policy (C1) | Built (`sandbox.network: restricted`, `sandbox.allow_hosts`; DESIGN.md §16.7). **Verified in a real Windows Sandbox on the dev host** with `TestSandboxNetworkPolicy`: Forgejo, listed hosts and the internet reachable, a LAN host blocked, a `nat` baseline reaching all. Not yet run under the service account or on another host. |
@@ -44,10 +47,11 @@ The full scope, with item ids (V, C, D), is DESIGN.md §16. In order:
      Use a distinct label (`windows-sandbox`) so the old runner (id 2, also `windows-latest`) cannot take the job (V6).
      Watch `out\bootstrap.log`. Also answers: the `file:///C:/sbx/in/token` URL form, and whether the
      `single task poller successfully fetched one task` line still matches the pinned runner. Time PortableGit in the sandbox (V5).
-   - **V2/V3** `schedule register --user .\sbx-runner`, `start`, `health`, `status`, push a job, `stop`, check nothing is left;
-     reboot with no one logged on. Then `service`. Unknowns: does `wsb` work headless and which rights it needs (batch or
-     service logon right; not `--highest-privileges`, see the elevation gotcha), whether `Register-ScheduledTask` accepts the
-     account and password as built. Record in [wsb-findings.md](wsb-findings.md) and DESIGN.md §15.8.
+   - **V2/V3** On the host that has the old task: `schedule unregister`, `register --user .\sbx-runner`, then with the
+     account logged on `start`, `health`, `status`, push a job, `stop`, check nothing is left. Then repeat with the
+     session locked and with RDP disconnected, and reboot with automatic logon. Unknowns: whether lock or disconnect
+     breaks `wsb`, whether `start` detects a not-logged-on account, and which rights `wsb` needs. Record in
+     [wsb-findings.md](wsb-findings.md) and DESIGN.md §15.8.
    - **V4** The lock and stop event between the administrator and `sbx-runner`.
 2. **Write the user documentation (D1-D10, DESIGN.md §16.4), with examples.** Start with D1 (README quick start) and D2
    (`docs/workflows.md`, the workflow author guide with worked workflows) as soon as V1 passes; then D3 (command reference),
@@ -63,6 +67,11 @@ The full scope, with item ids (V, C, D), is DESIGN.md §16. In order:
 
 ## Decisions made since DESIGN.md v0.3
 
+- Interactive session (owner, 2026-12-29): the task uses logon type Interactive, triggers at logon only, stores no
+  password and runs Limited; `--user` defaults to the current account; `--highest-privileges`, `--password-stdin`,
+  the logon-right check and the whole `service` command are removed. Keeping the account logged on is the operator's
+  choice and is documented, not configured (setup.md step 10). Added without being asked: `status`/`start` flag an
+  old Password task, `start` fails if the task never runs, and the logon trigger is delayed 30 s.
 - Network policy (owner, 2026-12-20): `restricted` allows the Forgejo instance and `sandbox.allow_hosts`, and blocks private ranges; allow-list values are names, IPs or CIDRs and are ignored with `nat`.
 - Out of scope (owner, 2026-12-20; re-add if a use case appears): Windows Event Log (C7), Hyper-V driver (C9, Windows Sandbox
   works), and updating `.reference/` (C10, reference material only). Added and built: a Prometheus-compatible metrics exporter on its own `metrics.listen` address (C9).
@@ -93,10 +102,8 @@ The full scope, with item ids (V, C, D), is DESIGN.md §16. In order:
   is set. Verified live with xget absent from `PATH`.
 - `provision-tools` remains as a hidden alias of `tools sync`.
 
-- `schedule`/`service` decisions (from the owner, 2026-12-16): logging is a rotating file only; `health` is the health file,
-  the `health` command and a loopback `/healthz`; the launchers are built before spike 1 and marked unverified; each has a
-  `status` verb. Applied without being asked, easy to change: `register` refuses while the other launcher is registered;
-  `unregister` stops but does not run `cleanup`; `--user` has no default.
+- Unattended running (owner, 2026-12-16): logging is a rotating file only; `health` is the health file, the `health`
+  command and a loopback `/healthz`; `unregister` stops but does not run `cleanup`.
 - A Scheduled Task is stopped through a named event, not by ending the task, because ending it terminates `run` before it
   can tear down the sandbox and delete the Forgejo runner (DESIGN.md §15.5).
 
@@ -108,15 +115,16 @@ The full scope, with item ids (V, C, D), is DESIGN.md §16. In order:
   and a different image could add another wide rule, in which case the cycle fails closed (exit 70) rather than run open.
 - **`wsb` fails from an elevated prompt** (2026-12-16: `wsb list` returned `Cancelled`; fine non-elevated; see
   [wsb-findings.md](wsb-findings.md)). `schedule register`/`start` need elevation, so their gate checks only that
-  `wsb.exe` is installed. `--highest-privileges` probably breaks the task; the default (Limited) is the one to try first.
-  Confirm the elevation behaviour before relying on it.
+  `wsb.exe` is installed. The task runs Limited.
+- **Interactive session needed:** signing the account out stops the runner and its sandbox; a reboot needs a new logon.
+  Lock and RDP disconnect are untested. The task shows a console window on the account's desktop, and closing it skips
+  teardown (hiding the window is a possible follow-up).
 - The readiness gate in `register`/`start` cannot decrypt the token or hash the tool cache from an administrator shell: they are
   ACL'd to the account that wrote them. It runs those checks only when the command is run as the target account, and says
-  so otherwise (it then only checks that the files exist, with warnings). The logon-right ("batch job" / "service") is a
-  warning, not a failure, and only local groups are resolved; the parser was checked against real `secedit` output from two hosts, but the gate itself has not run under the service account.
+  so otherwise (it then only checks that the files exist, with warnings). The gate has not run under the runner account.
 - `health` cannot see a supervisor that is stuck inside a call: the file refresh runs on its own goroutine. Every call has
   a timeout, so this should end by itself, but it is untested on a real host.
-- After three failed restarts the task or service stays failed (the restart settings are 3 times, as decided).
+- After three failed restarts the task stays failed (the restart settings are 3 times, as decided).
 
 - **Second real `run` (2026-12-15, 13:10):** live progress works. The sandbox
   booted in 3.7 s; bootstrap took 156 s (git 20 s, **node MSI 134 s**, the same
@@ -146,18 +154,12 @@ The full scope, with item ids (V, C, D), is DESIGN.md §16. In order:
 - To move to a newer xget, edit `DefaultXGetPin` in `internal/provision/xget.go`:
   version, then for each of amd64 and arm64 the URL, the archive's SHA-256 (from
   the release's `checksums.txt`) and the SHA-256 of the `xget.exe` inside it. `tools update` does not do this.
-- **Blocker (2026-12-24, real host, decision needed):** `wsb start` fails with `0x80070005` from the task's batch
-  logon (session 0, logon type Password) every cycle, but passes from an interactive session and from a temporary
-  task with logon type Interactive (run as `sbx-runner`, deleted afterwards). Most likely cause, not proven:
-  Windows Sandbox refuses a batch logon. This contradicts D2 (no login session needed). Not changed yet; options:
-  `schedule register` with an interactive logon type (needs a logged-on session: auto-logon, a kept session, or
-  another launcher). See docs/wsb-findings.md.
 - **Stale `WindowsSandboxServer.exe` (same host):** a server left after the first sandbox died (the operator
   signed the account out on purpose) blocked every start, interactive ones too, until killed. Built: after a
   refused `wsb start` with an empty `wsb list`, the driver ends this account's servers and retries once, and logs
   a warning with the ids. `cleanup` does not touch servers because an idle one is normal. Seen working on the
-  host (a server was ended on each refused start), but the retry still failed there because of the batch-logon
-  problem above, so a successful recovery has not been observed.
+  host (a server was ended on each refused start), but the retry still failed there because the task had a batch logon
+  (wsb-findings.md), so a successful recovery has not been observed.
 - `register` and `tools sync` take an optional `--user <account>` that grants the service account access to
   `credentials\`, `toolcache\` and `bin\` when they are run from another account; `doctor --user` checks that account
   and, without it, prints a notice. Found on the first real host (2026-12-24): register had been run as admin,

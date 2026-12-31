@@ -131,7 +131,7 @@ func Smoke(drv sandbox.Driver, boot time.Duration) Check {
 		case err != nil:
 			detail := "could not boot a sandbox: " + err.Error()
 			if strings.Contains(err.Error(), "sandbox_setup_incomplete") {
-				detail += " (first-run setup: start Windows Sandbox once as the service account, then retry)"
+				detail += " (first-run setup: start Windows Sandbox once as the account sbx-runner runs as, then retry)"
 			}
 			if stopErr != nil {
 				detail += "; and stopping it failed: " + stopErr.Error()

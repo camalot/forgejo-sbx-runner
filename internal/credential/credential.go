@@ -55,8 +55,9 @@ func (s *Store) Path(name string) (string, error) { return s.path(name) }
 
 // Save encrypts secret and stores it under name, replacing any previous value.
 //
-// Machine-scope DPAPI lets any process on this host decrypt the data, because
-// the service account never has an interactive profile to bind it to. The
+// Machine-scope DPAPI lets any process on this host decrypt the data, so that
+// another account (an administrator running `register --user`) can store a
+// token the runner's account can read. The
 // directory ACL (this account and SYSTEM only) is what keeps other users out,
 // so Save refuses to proceed if it cannot set it.
 func (s *Store) Save(name string, secret []byte) error {

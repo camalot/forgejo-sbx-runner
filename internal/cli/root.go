@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 
 	"github.com/camalot/forgejo-sbx-runner/internal/config"
@@ -62,20 +61,15 @@ type app struct {
 	// watchStop returns a context that also ends when `schedule stop` signals;
 	// nil uses the real stop event.
 	watchStop func(ctx context.Context) (context.Context, context.CancelFunc, error)
-	// inService reports whether this process was started by the Service Control
-	// Manager, and runService runs `run` under it; nil use the real ones.
-	inService  func() bool
-	runService func(name string, run func(ctx context.Context) error) error
-
-	// launchers returns the Scheduled Task and the service; nil uses the real ones.
-	launchers func() (task, service launcher.Launcher)
+	// newTask returns the Scheduled Task; nil uses the real one.
+	newTask func() launcher.Launcher
 	// isElevated reports whether this is an elevated prompt; nil checks the token.
 	isElevated func() bool
-	// promptPassword reads a password without echo; nil prompts on the console.
-	promptPassword func(out io.Writer, prompt string) (string, error)
 	// accountSID resolves an account name, and currentSID is the running account's SID.
 	accountSID func(account string) (string, error)
 	currentSID func() (string, error)
+	// currentUser is the running account's name; nil asks Windows.
+	currentUser func() (string, error)
 	// executable is the path of this program; nil uses os.Executable.
 	executable func() (string, error)
 	// lookPath finds programs for doctor; nil searches PATH.
@@ -101,25 +95,11 @@ func (a *app) watchStopSignal(ctx context.Context) (context.Context, context.Can
 	return instance.WatchStop(ctx, instance.StopEventName)
 }
 
-func (a *app) underServiceManager() bool {
-	if a.inService != nil {
-		return a.inService()
+func (a *app) task() launcher.Launcher {
+	if a.newTask != nil {
+		return a.newTask()
 	}
-	return launcher.IsService()
-}
-
-func (a *app) serviceRunner() func(string, func(context.Context) error) error {
-	if a.runService != nil {
-		return a.runService
-	}
-	return launcher.RunService
-}
-
-func (a *app) taskAndService() (launcher.Launcher, launcher.Launcher) {
-	if a.launchers != nil {
-		return a.launchers()
-	}
-	return launcher.NewTask(launcher.ServiceName), launcher.NewService(launcher.ServiceName)
+	return launcher.NewTask(launcher.TaskName)
 }
 
 // source returns the tool source, which is the real one unless a test replaced it.
@@ -210,7 +190,6 @@ func newRootCommandFor(a *app) *cobra.Command {
 	cmd.AddCommand(newDoctorCommand(a))
 	cmd.AddCommand(newHealthCommand(a))
 	cmd.AddCommand(newScheduleCommand(a))
-	cmd.AddCommand(newServiceCommand(a))
 	cmd.AddCommand(newToolsCommand(a))
 	cmd.AddCommand(newProvisionToolsCommand(a))
 	cmd.AddCommand(newVersionCommand())
@@ -258,8 +237,9 @@ Setup, in order:
        Verify a Forgejo API token that can manage runners, and store it.
   4. ` + appName + ` run
        Run jobs until stopped (Ctrl+C).
-  5. ` + appName + ` schedule register --user .\sbx-runner   (or: service register)
-       Run it unattended, as a Scheduled Task (or a Windows service), from an elevated prompt.
+  5. ` + appName + ` schedule register --user .\sbx-runner
+       Run it unattended, as a Scheduled Task, from an elevated prompt. It runs only while that
+       account is logged on, because Windows Sandbox needs an interactive session.
        ` + appName + ` health shows whether it is running well.
 
 ` + appName + ` run prepares the rest itself: it writes the default tools.yml when there is none and

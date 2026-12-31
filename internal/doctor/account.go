@@ -50,7 +50,7 @@ func WithoutWSBRun(e Env, checks []Check) []Check {
 	return out
 }
 
-// AccountChecks check the account a Scheduled Task or service will run as. sid
+// AccountChecks check the account the Scheduled Task will run as. sid
 // resolves an account name to its SID and acl prints a path's ACL (icacls).
 func AccountChecks(e Env, user string, sid func(account string) (string, error), acl func(path string) (string, error)) []Check {
 	var resolved string

@@ -98,7 +98,7 @@ Rejected alternatives are in §9.
 
 ```
 ┌──────────────────────────── Windows host ─────────────────────────────┐
-│  sbx-runner (Go; Scheduled Task as dedicated local user, D2/D6)    │
+│  sbx-runner (Go; Scheduled Task in a logged-on session, D2/D6)    │
 │   ├─ config loader (sbx-runner.yml)                                   │
 │   ├─ registrar    -> Forgejo API: mint ephemeral runner per cycle     │
 │   ├─ sandbox mgr  -> wsb.exe start/share/exec/list/stop               │
@@ -180,7 +180,7 @@ Operator experience:
 ```
 sbx-runner register --instance https://git.bit13.com --token <reg-token> \
                     --labels windows-latest,gpu --name <host>-sbx
-sbx-runner schedule register --user .\\sbx-runner   # Scheduled Task, §14 checklist (prompts for password)
+sbx-runner schedule register --user .\\sbx-runner   # Scheduled Task, runs while that account is logged on (§15.5)
 sbx-runner run                  # or let the task start it
 ```
 
@@ -223,13 +223,13 @@ Single module, `cmd/sbx-runner`, internal packages:
 | `internal/sandbox` | `SandboxDriver` interface + `wsb` implementation. |
 | `internal/supervisor` | State machine in §4.1, timeouts, backoff, signals. |
 | `internal/provision` | Build run dir, render guest `config.yml`, `bootstrap.ps1`, toolchain share layout, `tools.yml` manifest download + SHA-256 verify (§8.1). |
-| `internal/doctor` | Host readiness checks behind `sbx-runner doctor`, plus the opt-in `--smoke` sandbox boot, and the account checks used by `schedule`/`service` (§15.3). |
+| `internal/doctor` | Host readiness checks behind `sbx-runner doctor`, plus the opt-in `--smoke` sandbox boot, and the account checks used by `schedule` (§15.3). |
 | `internal/health` | The health file `run` keeps current, the verdict on it (`ok`, `failing`, `stale`, `stopped`), and the optional loopback `/healthz` endpoint (§15.7). The Windows Event Log is out of scope. |
 | `internal/metrics` | Prometheus exporter: a `supervisor.Observer` that derives its metrics from state changes and finished cycles, and the `/metrics` handler (§16.5). |
 | `internal/logfile` | Size-rotated log file for unattended runs (§15.6). |
 | `internal/instance` | The host-wide "one `run`" lock and the stop event, as named kernel objects (§15.5). |
-| `internal/launcher` | Scheduled Task and Windows service backends behind one interface, and the service handler (§15). |
-| `cmd/sbx-runner` | CLI: `register`, `tools` (`init`, `edit`, `path`, `list`, `sync`, `update`, `diff`), `run`, `cleanup`, `doctor`, `health`, `schedule` and `service` (`register`, `unregister`, `start`, `stop`, `status`) (built; the launchers are **not yet tested on a real host**, §15). |
+| `internal/launcher` | The Scheduled Task backend (§15). |
+| `cmd/sbx-runner` | CLI: `register`, `tools` (`init`, `edit`, `path`, `list`, `sync`, `update`, `diff`), `run`, `cleanup`, `doctor`, `health`, `schedule` (`register`, `unregister`, `start`, `stop`, `status`) (built; the task is **not yet tested on a real host**, §15). |
 
 ```go
 type SandboxDriver interface {
@@ -260,7 +260,7 @@ free disk on `Q:`.
 | Persistence | None; guest disk discarded. Only the optional `cache\` share persists — treat as untrusted (key by repo, no executables auto-run from it). |
 | Share abuse | Guest admin can read RO shares: nothing sensitive may be placed in `tools\`/`in\` besides the single-use token. |
 | Platform | Windows Sandbox is a lightweight Hyper-V VM; Microsoft does not claim it as a hard security boundary for malware. Acceptable for CI of trusted-ish repos; **do not** use for untrusted fork PRs without further review. |
-| Host service account | Runs as a dedicated local service account, no login session needed (D2; **contradicted on the first real host**, where a batch logon failed and an interactive one worked, see wsb-findings.md); least privilege that lets `wsb` run (§13 item 4, spike 1/2). |
+| Host account | Runs as a dedicated local account that **stays logged on**, because `wsb` needs an interactive session (D2, wsb-findings.md); least privilege that lets `wsb` run (§13 item 4, spike 2). The logged-on desktop is part of the attack surface: restrict console and RDP access. |
 
 ## 8. Guest environment and bootstrap
 
@@ -394,19 +394,15 @@ backend steps run as `NT AUTHORITY\SYSTEM`, not as the auto-signed-in
 |---|---|---|
 | **A. Supervisor + upstream `one-job` in guest (this spec)** | See above. | **Chosen.** No fork, no protocol work, smallest surface. |
 | B. Fork runner, add a `sandbox` backend (or gRPC *plugin* backend) | Daemon stays on host; each job's steps exec'd in sandbox via the `ExecutionsEnvironment` interface (~20 methods) or `act/plugin` gRPC. | Heavier: tracks upstream churn (runner is on v13 and moves fast), per-step guest IPC, Windows path/shell mapping. Revisit only if we need the runner permanently online during the boot gap or want one runner daemon to manage several sandboxes. The plugin route avoids a source fork and is the preferred way to do B. |
-| C. Hyper-V VM + checkpoint revert (same supervisor, different driver) | Pre-baked golden image, differencing disks, can run N in parallel, headless, works as a service, includes pre-installed toolchains (faster start). | Best scalability path; costs image maintenance. Our `SandboxDriver` interface keeps this open. Recommended if spike 1 (§10, D2) shows Windows Sandbox is unworkable unattended. |
+| C. Hyper-V VM + checkpoint revert (same supervisor, different driver) | Pre-baked golden image, differencing disks, can run N in parallel, headless, works with nobody logged on, includes pre-installed toolchains (faster start). | Best scalability path; costs image maintenance. Our `SandboxDriver` interface keeps this open. Spike 1 showed Windows Sandbox needs a logged-on session (D2); this is the way out if that becomes unacceptable. |
 | D. Fully homegrown Go runner (connect-rpc + `actions-proto`, own step executor) | Reimplement the runner. | Rejected: reimplements `act` (expression eval, actions resolution, caching, logs) for no benefit. |
 
 ## 10. Risks / items to verify before building (Phase 0 spikes)
 
-1. **Headless host operation (largest remaining risk).** Field notes (§14)
-   say a Scheduled Task as a dedicated local user, "run whether user is
-   logged on or not", can run `wsb start/exec/stop` with no login. Prove it
-   on the real host: reboot, no one logged in, the task starts, sandbox boots,
-   `wsb exec -r System` runs, `wsb stop` cleans up, and nothing hangs in
-   Session 0. Test both launchers: Scheduled Task and a Windows service under
-   the same dedicated user (D6). Also confirm `LocalSystem` really fails (F1)
-   so we can document why. If it fails, fall back to option C (Hyper-V).
+1. **Headless host operation. Answered: no.** `wsb` cannot be used without an
+   interactive session (determined 2026-12-29; [wsb-findings.md](wsb-findings.md)).
+   The runner is designed around a logged-on account (D2, D6). Option C
+   (Hyper-V) remains the path if nobody may be logged on.
 2. Rights the task account needs for `wsb.exe` (administrator vs Hyper-V
    Administrators vs plain user; "highest privileges" needed or not), and
    the **first-run initialization** (F2): after enabling the feature, log
@@ -460,23 +456,19 @@ Answered by the maintainer (2026-12-14):
   `one-job --handle` are available. The long-lived-token fallback in §5 is
   **dropped** from scope.
 - D2. **Use `wsb exec -r System`, never `-r ExistingLogin`/`wsb connect`.**
-  The guest then runs headless with no interactive session, on the host too.
-  If a specific host user is needed to launch `sbx-runner`, that is acceptable
-  provided it is documented (§13). Consequence: bootstrap and the runner run
-  as **SYSTEM** in the guest, not `WDAGUtilityAccount` (§8.2).
-- D6. **Host launcher: Scheduled Task by default; a Windows service is a
-  supported alternative.** Either way it must run as a dedicated local
-  (non-SYSTEM, non-NetworkService) user. Task: "Run whether user is logged on
-  or not", stored password (§14, F3). Service: "Log On As" the same user with
-  the "Log on as a service" right. A `LocalSystem` service is reported to
-  fail with `wsb start` (§14, F1). The task is the **simplest default**
-  (no service wrapper code, built-in restart/trigger settings); the service
-  option buys native service-control, recovery actions and event logging at
-  the cost of Go service plumbing (`golang.org/x/sys/windows/svc`). The
-  supervisor is written as a plain `run` loop with a thin launcher so both
-  modes share all code; `install-task` ships first, `install-service` is a
-  later add-on. Phase 0 spike 1 tests both modes so we can document the
-  difference.
+  The guest runs with no interactive guest session, so bootstrap and the runner
+  run as **SYSTEM** in the guest, not `WDAGUtilityAccount` (§8.2). **The host
+  does need an interactive session** (revised 2026-12-29): the original decision
+  assumed the host could be headless, and `wsb` cannot (wsb-findings.md).
+- D6. **Host launcher: a Scheduled Task in a logged-on session** (revised
+  2026-12-29). Logon type Interactive ("Run only when user is logged on"),
+  triggered at the account's logon, no stored password, limited privileges, as a
+  dedicated local (non-SYSTEM, non-NetworkService) user by preference. **The
+  Windows service alternative is removed**: a service runs in session 0, where
+  `wsb` cannot be used. The earlier "run whether logged on or not" task is
+  removed for the same reason. How the account is kept logged on (automatic
+  logon, or a session left signed in) is the operator's choice; sbx-runner
+  configures neither (setup.md step 10).
 - D7. Directory: `forgejo/runner/windows/` stays separate from
   `forgejo/runners/windows-latest/` (no merge). The old runner continues to
   serve `gpu`.
@@ -515,13 +507,12 @@ marked (verify) are not confirmed and are covered by Phase 0 spikes.
    Containers-DisposableClientVM -All`, then reboot. Open Windows Sandbox once
    so `wsb.exe` is installed (verify whether needed headless).
 4. **Task account for `sbx-runner`** (D6): a dedicated **local user** (not
-   `SYSTEM`, not `NetworkService`; not a domain admin). No interactive login
-   needed afterwards, but see F2 for the one-time initialization. Needs the
-   "Log on as a batch job" right, and whatever rights `wsb.exe` requires
-   (verify: administrator or Hyper-V Administrators; spike 2). Its password
-   is stored in the task, so manage/rotate it as a secret.
-5. **Run mechanism** (D6): Scheduled Task per the §14 checklist (default), or
-   a Windows service logging on as the same dedicated user. Replaces
+   `SYSTEM`, not `NetworkService`; not a domain admin). It **must stay logged
+   on** while the runner is in service; see F2 for the one-time initialization.
+   Needs whatever rights `wsb.exe` requires (verify: administrator or Hyper-V
+   Administrators; spike 2). sbx-runner neither asks for nor stores its
+   password; automatic logon, if used, does.
+5. **Run mechanism** (D6): a Scheduled Task per §15.5. Replaces
    today's `S-1-5-20` task for the sandboxed runner only. `sbx-runner` itself loops (cycle per §4.1), so the
    task only needs to start it and keep exactly one instance; failures
    restart the task. `sbx-runner cleanup` on start stops orphaned sandboxes
@@ -529,8 +520,8 @@ marked (verify) are not confirmed and are covered by Phase 0 spikes.
 6. **Folders** (ACL'd to the service account only): `%ProgramData%\sbx-runner\`
    (config, DPAPI-protected registration token, `runs\`, `toolcache\`, `cache\`)
    and the existing working volume (`Q:\forgejo-runner\...` today). Registration
-   token ACL must exclude other users (use machine-scope DPAPI plus ACL, since
-   the task user is non-interactive). **Also grant `SYSTEM` read access** to
+   token ACL must exclude other users (use machine-scope DPAPI plus ACL, so
+   that an administrator can store a token for the task user). **Also grant `SYSTEM` read access** to
    every folder mapped into the sandbox (§14, F4).
 7. **Network/firewall**: outbound from host to `git.bit13.com` (registration);
    guest egress via the sandbox NAT to Forgejo and package sources. Update
@@ -548,7 +539,9 @@ marked (verify) are not confirmed and are covered by Phase 0 spikes.
 
 These notes were supplied by the maintainer from outside sources and have
 **not** been verified by us. They drive the design but every item must be
-confirmed in Phase 0 (§10). F-numbers are referenced above.
+confirmed in Phase 0 (§10). F-numbers are referenced above. **F1 and F3 are
+superseded** where they say a task can run with nobody logged on: it cannot
+(wsb-findings.md, D6).
 
 - **F1. Host context.** `wsb start` reportedly fails under `LocalSystem`
   (sessions are tied to a user security context). A Scheduled Task as a real
@@ -652,14 +645,13 @@ the upstream runner source on `code.forgejo.org/forgejo/runner` (main).
   tools and started `one-job`. With the default tools that was about 160 s, of
   which Node's MSI took 135 s; Node is now a zip (6.5 s) and a runner polls about 38 s after registering, inside the §8.1 60 s budget (docs/runner-flow.md). A job queued meanwhile waits.
 
-## 15. Running unattended: `run` preflight, `schedule`, `service`, `health`
+## 15. Running unattended: `run` preflight, `schedule`, `health`
 
-Status: built and unit-tested with fakes. **Not yet run against a real Task Scheduler or Service Control Manager with
-the dedicated account**, and spike 1 (does `wsb` work headless from either) is still open. What was verified on the dev
-machine: the PowerShell the task is built from (the objects construct and the parameter set is valid), a password
-passed to `powershell.exe` on standard input, a read-only SCM query, `schedule status` and `service status` against
-the real hosts, and the named kernel objects within one process. What was **not**: registering, starting or stopping
-anything for real, and the lock and stop event between two different accounts.
+Status: built and unit-tested with fakes. **The task has not yet been registered, started or stopped for real.**
+`wsb` needs an interactive session (wsb-findings.md), so there is one launcher, a Scheduled Task that runs in the
+account's logged-on session. What was verified on the dev machine: the Interactive-logon task objects construct (without
+registering), a read-only `schedule status`, and the named kernel objects within one process. On the first real host, a
+temporary Interactive task passed `doctor --smoke` once. The lock and stop event between two accounts are not tested.
 
 ### 15.1 `run` preflight (built)
 
@@ -679,20 +671,17 @@ After the Forgejo checks, `run` fills the tool cache itself: it downloads every 
 ### 15.2 Commands
 
 ```
-sbx-runner schedule register|unregister|start|stop|status    # Scheduled Task (the default launcher, D6)
-sbx-runner service  register|unregister|start|stop|status    # Windows service (same verbs)
+sbx-runner schedule register|unregister|start|stop|status    # Scheduled Task (D6)
 sbx-runner health [--json] [--stale-after 2m]                # reads <data_dir>\health.json
 ```
 
-Both launchers run `sbx-runner --config <absolute path> run --log-file <path>` as a dedicated local user (`--user`,
-required, no default; the password is prompted). Every verb except `status` needs an elevated shell. `status` only
-reads and needs none (the service is opened with query rights). A launcher that is not registered is reported by
-`status`, not an error. The task and the service share one command builder (`internal/cli/launch.go`). These replace
-the `install-task` / `install-service` names used in §5, §11 and D6.
+The task runs `sbx-runner --config <absolute path> run --log-file <path>` as `--user`, which defaults to the account
+running `register`. Every verb except `status` needs an elevated shell; `status` only reads. A task that is not
+registered is reported by `status`, not an error.
 
 ### 15.3 Readiness gate
 
-`register` and `start` print one list of checks and, if any is a FAIL, register or start nothing; every failure is in
+`schedule register` and `start` print one list of checks and, if any is a FAIL, register or start nothing; every failure is in
 that one list. The checks are the `doctor` checks plus the account checks below. **Only warnings are added by the
 rights and cross-account checks: they never FAIL**, because what they cannot see is not proof of a problem, and a wrong
 FAIL would block a working setup.
@@ -722,37 +711,27 @@ metadata-only checks, both WARN at worst, that say what could and could not be s
 Observed on Windows: Go's `os.Stat` reports a file's existence and size from its directory entry even when the file's
 own ACL denies the caller, so from an administrator shell the common result is "exists", which is accurate.
 
-**`logon-right` (built 2026-12-20, C3).** WARN-only. `register` and `start` ask whether the account holds "Log on as a
-batch job" (Scheduled Task) or "Log on as a service" (service), by launcher kind. The script exports the effective
-policy with `secedit /export /areas USER_RIGHTS` (needs the elevated prompt these commands already require), lists the
-local groups the account is a direct member of, and counts a grant to the account's SID or name, to one of those
-groups, or to Everyone / Authenticated Users. A matching `SeDeny...LogonRight` entry is reported as a deny, which
-overrides any grant. A WARN gives the symptom (0x8007052E / 0x80070569 for the task, error 1069 for the service) and the
-`secpol.msc` path. Limits: only local groups and direct membership are resolved, so a right granted through a domain
-group or a nested group is not seen (the warning says so); `secedit` failing (not elevated) is a WARN. **The parser was
-tested against real elevated `secedit` output from two Windows 11 hosts** (excerpt in `internal/doctor/rights_test.go`):
-spaces around `=`, `*`-prefixed SIDs, some principals by bare name, absent lines for rights nobody holds. On both, the
-batch right goes only to Administrators, Backup Operators, Performance Log Users and IIS_IUSRS, so a new standard
-service account will normally get this warning until the right is granted (setup.md step 4).
+**No logon-right check.** The earlier `logon-right` warning looked for "Log on as a batch job" or "as a service",
+which an Interactive task does not use. It was removed with them (2026-12-29). A standard user can log on locally by
+default.
 
 ### 15.4 Account and password
 
-A dedicated local user (D2/D6, §13 item 4). The password is read from a no-echo console prompt, or from standard input
-with `--password-stdin` for automation. For the task it reaches `powershell.exe` on standard input, never on a command
-line or in the script text, and it is scrubbed from any error text. For the service it goes to the Service Control
-Manager in `CreateService`. sbx-runner does **not** store or log it, so a `register` cannot be replayed from a file;
-changing the password means unregistering and registering again.
+A dedicated local user (D2/D6, §13 item 4) is preferred; `--user` defaults to the current account. No password is
+asked for, passed or stored: an Interactive task uses the account's existing logon.
 
 ### 15.5 Scheduled Task settings, and one instance only
 
-- Triggers: at system startup (delayed 30 s, F3) and at logon of the account. Run whether the user is logged on or not
-  (`-User` with `-Password`). `--highest-privileges` sets the run level to Highest; the default is Limited because
-  whether `wsb` needs more is unverified, and `wsb` appears not to work from an elevated prompt at all (15.3), so Highest
-  may break the task.
+- Principal: logon type **Interactive** ("run only when user is logged on"), run level **Limited** (`wsb` fails from
+  an elevated prompt, wsb-findings.md). A `.\name` account is registered as `COMPUTERNAME\name`.
+- Trigger: at the account's logon, delayed 30 s (F3, for automatic logon right after boot). There is no startup
+  trigger, because with no session nothing can start.
 - Settings: no execution time limit; start when available; restart on failure (3 times, 1 minute apart); multiple
   instances: do not start a new one; runs on batteries.
-- Service: automatic (delayed start), logs on as the account, recovery action "restart after 1 minute" three times with a
-  1-day reset, and "also for non-crash failures" so a `run` that exits with an error is restarted.
+- `start` waits up to 10 s to see the task running: the Task Scheduler accepts a start for an account that is not
+  logged on and then does nothing. Not yet observed on a real host.
+- A task left by an earlier version (logon type Password) is reported by `status` and refused by `start`.
+- The console program shows a window on the account's desktop. Closing it ends `run` without teardown.
 - **One `run` per host.** Windows Sandbox allows one instance. `run` takes the host-wide mutex
   `Global\sbx-runner-run` before anything else, and in particular before the startup cleanup, which would kill the
   running instance's sandbox. If it is held, `run` logs "already active" and **exits 0**, so the restart settings do
@@ -763,20 +742,16 @@ changing the password means unregistering and registering again.
   behind. So `schedule stop` first sets the named event `Global\sbx-runner-stop`; `run` watches it and cancels its
   context as Ctrl+C does, so the current cycle is torn down. It waits up to `--timeout` (default 4 minutes; the
   supervisor's teardown bound is 2) and only then terminates the task, saying so. If the event does not exist, `run` has
-  not reached its stop watcher and has no sandbox, so the task is terminated at once. A service handles the Stop
-  control itself: it cancels the context and reports StopPending, with a rising checkpoint, until the teardown ends.
+  not reached its stop watcher and has no sandbox, so the task is terminated at once.
 - `unregister` stops as above, then deletes. It does **not** run `cleanup`: a sandbox belongs to the account that
   started it, and `cleanup` run by the administrator may not see it.
-- `register` refuses while the **other** launcher is registered (the mutex is the backstop). This was proposed in the
-  plan and not discussed further; it is easy to relax.
 
 ### 15.6 Logging (decided: rotating file)
 
 `run --log-file <path>` (or `log.file`) writes the log to a size-rotated file as well as standard error
 (`log.max_size_mb`, default 10; `log.max_files`, default 5 rotated files, named `x.log.1` to `x.log.5`).
-`schedule register` and `service register` always pass `--log-file`: `log.file` if set, otherwise
-`<data_dir>\logs\sbx-runner.log`. A service has no usable standard error, so under the Service Control Manager the log
-goes to the file only, and falls back to that default path. While a file is in use, the error that ends `run` is also
+`schedule register` always passes `--log-file`: `log.file` if set, otherwise
+`<data_dir>\logs\sbx-runner.log`. While a file is in use, the error that ends `run` is also
 written to it. A rotation that fails (another program has the file open) is skipped and logging continues.
 **The Windows Event Log was not chosen and is not built.**
 
@@ -804,12 +779,12 @@ is taken stops `run` with an error instead of quietly running without it. It rea
 
 ### 15.8 Still open
 
-1. **Spike 1:** whether `wsb` works headless from a task or service with the dedicated account, and whether the account
-   needs the batch/service logon right. `--highest-privileges` is probably harmful (`wsb` failed when elevated). The gate now warns when the right is not found (15.3).
-2. ~~The logon-right check and the token and tool-cache checks from an administrator shell~~: built as WARN-only (15.3); run it once from an elevated prompt (V3).
+1. **Spike 1 answered:** `wsb` needs an interactive session. Still unverified: the registered task running real jobs,
+   a locked or disconnected session, and a restart after reboot with automatic logon.
+2. ~~The token and tool-cache checks from an administrator shell~~: built as WARN-only (15.3); run it once from an elevated prompt (V3).
 3. The lock and the stop event across two different accounts (the DACL is written to allow it; not tested).
 4. ~~Windows Event Log entries~~: out of scope.
-5. If Forgejo is down for longer than the three restarts cover, the task or service stays failed until started again.
+5. If Forgejo is down for longer than the three restarts cover, the task stays failed until started again.
 
 ## 16. Remaining work (reviewed 2026-12-20)
 
@@ -822,8 +797,8 @@ until it has been run on a real host.
 | # | Item | Answers | Where recorded |
 | --- | --- | --- | --- |
 | V1 | A queued workflow runs to a **passing** result in a sandbox (the first job exited 0, its steps were not checked). Include a `actions/checkout` step and a `shell: bash` step. | R1, R2, `file:///C:/sbx/in/token` URL form, job pick-up log line | wsb-findings.md, §14.2 |
-| V2 | `schedule register/start/stop/unregister` for real, as the dedicated account, with no one logged on, across a reboot (spike 1). Then the same for `service`. | D6, F1, F2, F3, F4, §15.8 items 1 and 5 | wsb-findings.md, §15 |
-| V3 | Rights the account needs for `wsb` (batch/service logon right, group membership; spike 2) and the first-run setup (F2). | §13 item 4 | setup.md steps 4 and 6 |
+| V2 | `schedule register/start/stop/unregister` for real, as the dedicated account, logged on; then with the session locked and disconnected, and across a reboot with automatic logon. | D6, F2, F3, F4, §15.8 items 1 and 5 | wsb-findings.md, §15 |
+| V3 | Rights the account needs for `wsb` (group membership; spike 2) and the first-run setup (F2). | §13 item 4 | setup.md steps 4 and 6 |
 | V4 | `Global\sbx-runner-run` and `Global\sbx-runner-stop` between an administrator and the `sbx-runner` account. | §15.5, §15.8 item 3 | §15.5 |
 | V5 | PortableGit extraction time inside a sandbox; boot-to-polling against the 60 s budget (§8.1). | spike 4 | runner-flow.md |
 | V6 | Label clash with the old runner (`windows-latest` on both) and a distinct test label. | D4 | setup.md step 10 |
@@ -834,7 +809,7 @@ until it has been run on a real host.
 | --- | --- | --- |
 | C1 | `sandbox.network: restricted` (F7): guest firewall policy in `bootstrap.ps1`. | **Built** 2026-12-20 (§16.7). Verified in a real sandbox on one host. |
 | C2 | Forgejo runners orphaned by a supervisor crash. | **Built** 2026-12-20 (§16.6). |
-| C3 | Readiness gate: logon-right check, and token and tool-cache checks from an administrator shell (§15.3). | **Built** 2026-12-20, warnings only (owner's decision: hint, never fail). The elevated `secedit` output was not observed. |
+| C3 | Readiness gate: token and tool-cache checks from an administrator shell (§15.3). | **Built** 2026-12-20, warnings only (owner's decision: hint, never fail). The logon-right check was removed on 2026-12-29 with batch and service logons. |
 | C4 | Label-to-profile mapping (§8.1): `tools.profiles` selects profiles for the whole runner today; per-label profiles are not built. | Only needed once there is more than one label. |
 | C5 | PowerShell 7 in the guest (HANDOFF decision: winget serves an MSIX the guest cannot install). Source from an MSI or zip, or document the Windows PowerShell fallback as final. | Also decides Q6. |
 | C6 | `tools update` downloads each tool once to hash it and `tools sync` again. Share the download. | Minor. |
@@ -848,7 +823,6 @@ until it has been run on a real host.
 
 - Q6: the baseline tools beyond the shipped defaults (follows C5).
 - Q7: fork PRs and untrusted code. Until decided, the documentation states the safe default (§12) prominently.
-- Whether `register` keeps refusing while the other launcher is registered (§15.5), and whether C3 is built.
 
 ### 16.4 User documentation to write (with examples)
 
@@ -861,8 +835,8 @@ and each workflow snippet is one that was pushed to a real Forgejo and passed.
 | --- | --- | --- | --- |
 | D1 | `README.md` quick start | anyone arriving | What it is in three sentences, install (scoop, release zip), the shortest path from nothing to a passing job: `config init`, `register`, `tools sync`, `run`, a 10-line workflow. A diagram link to runner-flow.md. |
 | D2 | `docs/workflows.md` workflow author guide | people writing `.forgejo/workflows` | `runs-on` label usage; what is in the guest (tools, shells, user is SYSTEM, `C:\work`); installing more at job time (`choco`, direct download, `actions/setup-*`) and what is lost afterwards; no Docker, no reboots, no winget or Store; secrets; `shell: bash` and `shell: pwsh` fallbacks; timeouts (`timeouts.job`, `timeouts.max_idle`); the startup gap (jobs wait about 40 s between cycles); **worked workflows**: hello world, checkout and build a Go and a Node project, upload artifacts, a job that needs an extra tool, and a job that fails on purpose to show the log. |
-| D3 | `docs/commands.md` CLI reference | operators | Every command and flag, one example each, with sample output: `config init/show`, `register`, `tools *`, `run`, `cleanup --dry-run`, `doctor [--smoke]`, `health [--json]`, `schedule *`, `service *`, `version`. Exit codes. Which commands need elevation and which account to run as. |
-| D4 | `docs/operations.md` runbook | operators | Day 2: start, stop and restart; reading `sbx-runner.log` and `health`; a monitor polling `/healthz`; upgrading sbx-runner and re-pinning tools (`tools update`, `tools diff`); rotating the API token and the account password (unregister and register again); moving to a new host; removing a runner completely; what to do after a crash or a power loss (`cleanup`, orphaned runners in Forgejo); log and disk housekeeping. |
+| D3 | `docs/commands.md` CLI reference | operators | Every command and flag, one example each, with sample output: `config init/show`, `register`, `tools *`, `run`, `cleanup --dry-run`, `doctor [--smoke]`, `health [--json]`, `schedule *`, `version`. Exit codes. Which commands need elevation and which account to run as. |
+| D4 | `docs/operations.md` runbook | operators | Day 2: start, stop and restart; reading `sbx-runner.log` and `health`; a monitor polling `/healthz`; upgrading sbx-runner and re-pinning tools (`tools update`, `tools diff`); rotating the API token and the account password (update automatic logon if used); moving to a new host; removing a runner completely; what to do after a crash or a power loss (`cleanup`, orphaned runners in Forgejo); log and disk housekeeping. |
 | D5 | `docs/troubleshooting.md` | everyone | Symptom-first: "job stays queued", "runner is offline in Forgejo", "job went to the old runner", "sandbox does not boot", "tool install failed", "health says stale". Each with the exact log line to look for and the fix. Absorbs and extends the table in setup.md. |
 | D6 | `docs/security.md` | operators and reviewers | The threat model in plain language: what the sandbox protects against and what it does not (§7), choosing the scope, why fork PRs are unsafe by default (Q7), what lives in `tools\` and `in\`, the account's rights, the `restricted` network policy once C1 exists. Example: a safe Forgejo repository setting for fork PRs. |
 | D7 | `docs/configuration.md` additions | operators | A complete annotated `sbx-runner.yml` for each scope (instance, org, repo), the environment-variable and flag forms of each key, and a "which keys to change first" list. |

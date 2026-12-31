@@ -81,8 +81,8 @@ func (c Config) Render() []byte {
 	}
 
 	b.WriteString("\nlog:\n")
-	b.WriteString("  # Also write the log to this file, rotated. `schedule register` and `service register`\n")
-	b.WriteString("  # pass --log-file <data_dir>\\logs\\sbx-runner.log, because a task or service has no console.\n")
+	b.WriteString("  # Also write the log to this file, rotated. `schedule register`\n")
+	b.WriteString("  # passes --log-file <data_dir>\\logs\\sbx-runner.log, so an unattended run keeps a log.\n")
 	if c.Log.File == "" {
 		b.WriteString("  # file: C:\\ProgramData\\sbx-runner\\logs\\sbx-runner.log\n")
 	} else {

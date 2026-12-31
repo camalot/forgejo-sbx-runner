@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,14 +71,9 @@ func (f *fakeLauncher) did(call string) bool {
 type launchEnv struct {
 	a       *app
 	task    *fakeLauncher
-	service *fakeLauncher
 	cfg     string
 	data    string
 	forgejo *fakeForgejo
-	// rights is what the fake `secedit` exports; rightsErr makes it fail, as it
-	// does without elevation.
-	rights    string
-	rightsErr error
 }
 
 const (
@@ -96,9 +90,10 @@ func newLaunchEnv(t *testing.T) *launchEnv {
 	if err := mkdir(data); err != nil {
 		t.Fatal(err)
 	}
-	e := &launchEnv{rights: "SeBatchLogonRight = *S-1-5-32-544,*" + runnerSID + "\r\nSeServiceLogonRight = *" + runnerSID + "\r\n", task: &fakeLauncher{kind: "Scheduled Task"}, service: &fakeLauncher{kind: "Windows service"}, cfg: cfg, data: data, forgejo: f}
+	e := &launchEnv{task: &fakeLauncher{kind: "Scheduled Task"}, cfg: cfg, data: data, forgejo: f}
 	a := testApp(&fakeDriver{})
-	a.launchers = func() (launcher.Launcher, launcher.Launcher) { return e.task, e.service }
+	a.newTask = func() launcher.Launcher { return e.task }
+	a.currentUser = func() (string, error) { return `.\sbx-runner`, nil }
 	a.isElevated = func() bool { return true }
 	a.executable = func() (string, error) { return `C:\Program Files\sbx-runner\sbx-runner.exe`, nil }
 	a.accountSID = func(account string) (string, error) {
@@ -110,11 +105,8 @@ func newLaunchEnv(t *testing.T) *launchEnv {
 	a.currentSID = func() (string, error) { return adminSID, nil }
 	a.lookPath = func(name string) (string, error) { return `C:\Windows\System32\` + name, nil }
 	a.describeACL = func(string) (string, error) { return `data HOST\sbx-runner:(OI)(CI)(M)`, nil }
-	a.promptPassword = func(io.Writer, string) (string, error) { return "prompted-pw", nil }
 	a.powerShell = func(_ context.Context, script string) (string, error) {
 		switch {
-		case strings.Contains(script, "secedit"):
-			return e.rights, e.rightsErr
 		case strings.Contains(script, "CurrentVersion"):
 			return `{"EditionID":"Professional","CurrentBuildNumber":"26100"}`, nil
 		case strings.Contains(script, "HypervisorPresent"):
@@ -146,12 +138,12 @@ func (e *launchEnv) run(t *testing.T, stdin string, args ...string) (string, err
 
 func TestScheduleRegisterRegistersTheTask(t *testing.T) {
 	e := newLaunchEnv(t)
-	out, err := e.run(t, "s3cret-pw\r\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin")
+	out, err := e.run(t, "", "schedule", "register", "--user", `.\sbx-runner`)
 	if err != nil {
 		t.Fatalf("register: %v\n%s", err, out)
 	}
 	s := e.task.spec
-	if s.User != `.\sbx-runner` || s.Password != "s3cret-pw" || s.Exe != `C:\Program Files\sbx-runner\sbx-runner.exe` || s.HighestPrivileges {
+	if s.User != `.\sbx-runner` || s.Exe != `C:\Program Files\sbx-runner\sbx-runner.exe` {
 		t.Errorf("spec = %+v", s)
 	}
 	absCfg, _ := filepath.Abs(e.cfg)
@@ -162,69 +154,60 @@ func TestScheduleRegisterRegistersTheTask(t *testing.T) {
 	if s.WorkDir != e.data {
 		t.Errorf("work dir = %q", s.WorkDir)
 	}
-	if strings.Contains(out, "s3cret-pw") {
-		t.Error("the output leaks the password")
-	}
-	if !strings.Contains(out, "Registered the Scheduled Task") || !strings.Contains(out, "schedule start") {
-		t.Errorf("output:\n%s", out)
-	}
-	if e.service.did("register") {
-		t.Error("registered the other launcher too")
+	for _, want := range []string{"Registered the Scheduled Task", "only while", "logged on", "schedule start"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
 	}
 }
 
-func TestRegisterPromptsWhenNotGivenStdin(t *testing.T) {
+func TestScheduleRegisterDefaultsToTheCurrentAccount(t *testing.T) {
 	e := newLaunchEnv(t)
-	if out, err := e.run(t, "", "schedule", "register", "--user", `.\sbx-runner`); err != nil {
-		t.Fatalf("register: %v\n%s", err, out)
+	e.a.currentUser = func() (string, error) { return `HOST\me`, nil }
+	e.a.accountSID = func(string) (string, error) { return adminSID, nil }
+	out, err := e.run(t, "", "schedule", "register")
+	// Running as the target account runs the full doctor checks, which fail on
+	// this fake host for want of a token; the account is what is being tested.
+	if !strings.Contains(out, `HOST\me exists`) {
+		t.Fatalf("err = %v\n%s", err, out)
 	}
-	if e.task.spec.Password != "prompted-pw" {
-		t.Errorf("password = %q", e.task.spec.Password)
+
+	e.a.currentUser = func() (string, error) { return "", errors.New("no user") }
+	if _, err := e.run(t, "", "schedule", "register"); err == nil || !strings.Contains(err.Error(), "--user") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
-func TestRegisterRejectsAnEmptyPassword(t *testing.T) {
+func TestScheduleRegisterPassesTheLogLevel(t *testing.T) {
 	e := newLaunchEnv(t)
-	if _, err := e.run(t, "\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin"); err == nil || e.task.did("register") {
-		t.Fatalf("err = %v, registered = %v", err, e.task.did("register"))
-	}
-}
-
-func TestScheduleRegisterHighestPrivilegesAndLogLevel(t *testing.T) {
-	e := newLaunchEnv(t)
-	if out, err := e.run(t, "pw\n", "--log-level", "debug", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin", "--highest-privileges"); err != nil {
+	if out, err := e.run(t, "", "--log-level", "debug", "schedule", "register", "--user", `.\sbx-runner`); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if !e.task.spec.HighestPrivileges || !strings.Contains(strings.Join(e.task.spec.Args, " "), "--log-level debug") {
+	if !strings.Contains(strings.Join(e.task.spec.Args, " "), "--log-level debug") {
 		t.Errorf("spec = %+v", e.task.spec)
 	}
 }
 
-func TestServiceRegisterUsesTheServiceAndHasNoPrivilegeFlag(t *testing.T) {
+func TestThereIsNoServiceCommandOrPasswordOption(t *testing.T) {
 	e := newLaunchEnv(t)
-	out, err := e.run(t, "pw\n", "service", "register", "--user", `.\sbx-runner`, "--password-stdin")
-	if err != nil {
-		t.Fatalf("%v\n%s", err, out)
+	for _, args := range [][]string{
+		{"service", "status"},
+		{"schedule", "register", "--password-stdin"},
+		{"schedule", "register", "--highest-privileges"},
+	} {
+		if _, err := e.run(t, "", args...); err == nil {
+			t.Errorf("%v was accepted", args)
+		}
 	}
-	if !e.service.did("register") || e.task.did("register") {
-		t.Errorf("service %v, task %v", e.service.calls, e.task.calls)
-	}
-	if !strings.Contains(out, "Log on as a service") {
-		t.Errorf("output should mention the logon right:\n%s", out)
-	}
-	if _, err := e.run(t, "pw\n", "service", "register", "--user", `.\sbx-runner`, "--highest-privileges"); err == nil {
-		t.Error("service register accepted --highest-privileges")
+	if e.task.did("register") {
+		t.Error("registered")
 	}
 }
 
-func TestRegisterNeedsElevationAndAUser(t *testing.T) {
+func TestRegisterNeedsElevation(t *testing.T) {
 	e := newLaunchEnv(t)
 	e.a.isElevated = func() bool { return false }
-	if _, err := e.run(t, "pw\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin"); !errors.Is(err, errNotElevated) {
-		t.Fatalf("err = %v", err)
-	}
-	e.a.isElevated = func() bool { return true }
-	if _, err := e.run(t, "", "schedule", "register"); err == nil || !strings.Contains(err.Error(), "user") {
+	if _, err := e.run(t, "", "schedule", "register", "--user", `.\sbx-runner`); !errors.Is(err, errNotElevated) {
 		t.Fatalf("err = %v", err)
 	}
 	if e.task.did("register") {
@@ -232,28 +215,20 @@ func TestRegisterNeedsElevationAndAUser(t *testing.T) {
 	}
 }
 
-func TestRegisterRefusesWhenEitherLauncherIsAlreadyRegistered(t *testing.T) {
+func TestRegisterRefusesWhenTheTaskIsAlreadyRegistered(t *testing.T) {
 	e := newLaunchEnv(t)
-	e.service.st = launcher.Status{Registered: true}
-	if _, err := e.run(t, "pw\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin"); err == nil || !strings.Contains(err.Error(), "service unregister") {
-		t.Fatalf("err = %v", err)
-	}
-	e.service.st = launcher.Status{}
 	e.task.st = launcher.Status{Registered: true}
-	if _, err := e.run(t, "pw\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin"); err == nil || !strings.Contains(err.Error(), "already registered") {
+	if _, err := e.run(t, "", "schedule", "register", "--user", `.\sbx-runner`); err == nil || !strings.Contains(err.Error(), "already registered") {
 		t.Fatalf("err = %v", err)
 	}
-	if e.task.did("register") || e.service.did("register") {
-		t.Error("registered over an existing launcher")
+	if e.task.did("register") {
+		t.Error("registered over an existing task")
 	}
 }
 
 func TestRegisterChecksEverythingAndRegistersNothingOnAFailure(t *testing.T) {
 	e := newLaunchEnv(t)
 	e.a.lookPath = func(string) (string, error) { return "", errors.New("not found") } // wsb missing
-	prompted := false
-	e.a.promptPassword = func(io.Writer, string) (string, error) { prompted = true; return "x", nil }
-
 	out, err := e.run(t, "", "schedule", "register", "--user", `.\nobody`)
 	if err == nil || !strings.Contains(err.Error(), "nothing was registered") {
 		t.Fatalf("err = %v\n%s", err, out)
@@ -264,8 +239,8 @@ func TestRegisterChecksEverythingAndRegistersNothingOnAFailure(t *testing.T) {
 			t.Errorf("output missing %q:\n%s", want, out)
 		}
 	}
-	if e.task.did("register") || prompted {
-		t.Errorf("registered %v, prompted %v", e.task.did("register"), prompted)
+	if e.task.did("register") {
+		t.Error("registered")
 	}
 }
 
@@ -275,7 +250,7 @@ func TestRegisterDoesNotRunWSBBecauseItFailsWhenElevated(t *testing.T) {
 	e.a.newDriver = func(cfgArg config.Config) sandboxDriver {
 		return &fakeDriver{listErr: errors.New(`wsb list failed (exit 2148734208): Status(StatusCode="Cancelled")`)}
 	}
-	out, err := e.run(t, "pw\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin")
+	out, err := e.run(t, "", "schedule", "register", "--user", `.\sbx-runner`)
 	if err != nil || !e.task.did("register") {
 		t.Fatalf("register: %v\n%s", err, out)
 	}
@@ -298,7 +273,7 @@ func TestDoctorHintsAtElevationWhenWSBIsCancelled(t *testing.T) {
 
 func TestRegisterChecksTheTokenOnlyAsTheAccountThatOwnsIt(t *testing.T) {
 	e := newLaunchEnv(t)
-	out, err := e.run(t, "pw\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin")
+	out, err := e.run(t, "", "schedule", "register", "--user", `.\sbx-runner`)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -310,7 +285,7 @@ func TestRegisterChecksTheTokenOnlyAsTheAccountThatOwnsIt(t *testing.T) {
 	// As the account itself, the full doctor checks run. The host has no token stored, so they fail.
 	e2 := newLaunchEnv(t)
 	e2.a.currentSID = func() (string, error) { return runnerSID, nil }
-	out, err = e2.run(t, "pw\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin")
+	out, err = e2.run(t, "", "schedule", "register", "--user", `.\sbx-runner`)
 	if err == nil || !strings.Contains(out, "[FAIL] api-token") || strings.Contains(out, "Not checked from this account") {
 		t.Fatalf("err = %v\n%s", err, out)
 	}
@@ -319,55 +294,9 @@ func TestRegisterChecksTheTokenOnlyAsTheAccountThatOwnsIt(t *testing.T) {
 	}
 }
 
-func TestRegisterWarnsButProceedsWhenTheBatchRightIsNotFound(t *testing.T) {
-	e := newLaunchEnv(t)
-	e.rights = "SeBatchLogonRight = *S-1-5-32-544\r\n"
-	out, err := e.run(t, "pw\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin")
-	if err != nil || !e.task.did("register") {
-		t.Fatalf("register: %v\n%s", err, out)
-	}
-	for _, want := range []string{"[WARN] logon-right", `"Log on as a batch job"`, "secpol.msc", "0x8007052E"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("output missing %q:\n%s", want, out)
-		}
-	}
-}
-
-func TestRegisterReportsTheBatchRightWhenItIsHeld(t *testing.T) {
-	e := newLaunchEnv(t)
-	out, err := e.run(t, "pw\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin")
-	if err != nil || !strings.Contains(out, "[OK  ] logon-right") {
-		t.Fatalf("%v\n%s", err, out)
-	}
-}
-
-func TestServiceRegisterChecksTheServiceRightNotTheBatchRight(t *testing.T) {
-	e := newLaunchEnv(t)
-	e.rights = "SeBatchLogonRight = *" + runnerSID + "\r\n" // batch only
-	out, err := e.run(t, "pw\n", "service", "register", "--user", `.\sbx-runner`, "--password-stdin")
-	if err != nil || !e.service.did("register") {
-		t.Fatalf("register: %v\n%s", err, out)
-	}
-	if !strings.Contains(out, "[WARN] logon-right") || !strings.Contains(out, `"Log on as a service"`) {
-		t.Errorf("output:\n%s", out)
-	}
-}
-
-func TestRegisterWarnsButProceedsWhenTheRightsPolicyCannotBeRead(t *testing.T) {
-	e := newLaunchEnv(t)
-	e.rightsErr = errors.New("secedit /export failed (it needs an elevated prompt)")
-	out, err := e.run(t, "pw\n", "schedule", "register", "--user", `.\sbx-runner`, "--password-stdin")
-	if err != nil || !e.task.did("register") {
-		t.Fatalf("register: %v\n%s", err, out)
-	}
-	if !strings.Contains(out, "[WARN] logon-right") || !strings.Contains(out, "could not read the user rights policy") {
-		t.Errorf("output:\n%s", out)
-	}
-}
-
 func TestRegisterNeedsAConfigFile(t *testing.T) {
 	a := &app{}
-	if _, err := a.launchSpec(`.\sbx-runner`, false); err == nil || !strings.Contains(err.Error(), "config") {
+	if _, err := a.launchSpec(`.\sbx-runner`); err == nil || !strings.Contains(err.Error(), "config") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -392,6 +321,25 @@ func TestStartRefusesWhenTheHostIsNotReady(t *testing.T) {
 	_, err := e.run(t, "", "schedule", "start")
 	if err == nil || !strings.Contains(err.Error(), "nothing was started") || e.task.did("start") {
 		t.Fatalf("err = %v, started = %v", err, e.task.did("start"))
+	}
+}
+
+func TestAPasswordTaskFromAnEarlierVersionIsReported(t *testing.T) {
+	e := newLaunchEnv(t)
+	e.task.st = launcher.Status{Registered: true, State: "Ready", User: `.\sbx-runner`, LogonType: "Password"}
+	_, err := e.run(t, "", "schedule", "start")
+	if err == nil || !strings.Contains(err.Error(), "schedule unregister") || e.task.did("start") {
+		t.Fatalf("err = %v, calls %v", err, e.task.calls)
+	}
+	out, err := e.run(t, "", "schedule", "status")
+	if err != nil || !strings.Contains(out, "Warning:") || !strings.Contains(out, "Password") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+
+	e.task.st.LogonType = launcher.LogonInteractive
+	out, err = e.run(t, "", "schedule", "status")
+	if err != nil || strings.Contains(out, "Warning:") {
+		t.Fatalf("%v\n%s", err, out)
 	}
 }
 
@@ -428,12 +376,12 @@ func TestStop(t *testing.T) {
 
 func TestStopWhenNotRunningOrNotRegistered(t *testing.T) {
 	e := newLaunchEnv(t)
-	if _, err := e.run(t, "", "service", "stop"); err == nil {
-		t.Error("stopping an unregistered service succeeded")
+	if _, err := e.run(t, "", "schedule", "stop"); err == nil {
+		t.Error("stopping an unregistered task succeeded")
 	}
-	e.service.st = launcher.Status{Registered: true, State: "Stopped"}
-	out, err := e.run(t, "", "service", "stop")
-	if err != nil || e.service.did("stop") || !strings.Contains(out, "not running") {
+	e.task.st = launcher.Status{Registered: true, State: "Ready"}
+	out, err := e.run(t, "", "schedule", "stop")
+	if err != nil || e.task.did("stop") || !strings.Contains(out, "not running") {
 		t.Fatalf("err = %v\n%s", err, out)
 	}
 }
@@ -462,7 +410,7 @@ func TestUnregisterDoesNotRemoveWhenTheStopFails(t *testing.T) {
 
 func TestUnregisterNotRegistered(t *testing.T) {
 	e := newLaunchEnv(t)
-	if _, err := e.run(t, "", "service", "unregister"); err == nil {
+	if _, err := e.run(t, "", "schedule", "unregister"); err == nil {
 		t.Fatal("no error")
 	}
 }
@@ -489,13 +437,11 @@ func TestStatus(t *testing.T) {
 	}
 }
 
-func TestEveryVerbExistsOnBothCommands(t *testing.T) {
+func TestEveryScheduleVerbExists(t *testing.T) {
 	root := newRootCommandFor(testApp(&fakeDriver{}))
-	for _, parent := range []string{"schedule", "service"} {
-		for _, verb := range []string{"register", "unregister", "start", "stop", "status"} {
-			if c, _, err := root.Find([]string{parent, verb}); err != nil || c.Name() != verb {
-				t.Errorf("%s %s: %v", parent, verb, err)
-			}
+	for _, verb := range []string{"register", "unregister", "start", "stop", "status"} {
+		if c, _, err := root.Find([]string{"schedule", verb}); err != nil || c.Name() != verb {
+			t.Errorf("schedule %s: %v", verb, err)
 		}
 	}
 }

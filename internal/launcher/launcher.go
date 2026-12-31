@@ -1,9 +1,10 @@
-// Package launcher registers and controls the two ways to run `sbx-runner run`
-// unattended: a Scheduled Task (the default) and a Windows service. Both take the
-// same Spec and offer the same verbs, so the commands are written once.
+// Package launcher registers and controls the Scheduled Task that runs
+// `sbx-runner run`. The task runs in the account's interactive session, because
+// Windows Sandbox refuses to start without one (docs/wsb-findings.md). For the
+// same reason there is no Windows service: a service always runs in session 0.
 //
-// Nothing here has been run against a real Task Scheduler or Service Control
-// Manager with a dedicated account yet; see docs/DESIGN.md section 15.
+// Nothing here has been run against a real Task Scheduler with a dedicated
+// account in this form yet; see docs/DESIGN.md section 15.
 package launcher
 
 import (
@@ -24,35 +25,36 @@ type Spec struct {
 	// Description is shown in the Task Scheduler or the Services list.
 	Description string
 
-	// User is the dedicated local account, as DOMAIN\name or .\name.
+	// User is the account the task runs as, as .\name, DOMAIN\name or name. The
+	// task runs only while that account is logged on.
 	User string
-	// Password is the account's password. It is handed to the Task Scheduler or
-	// the Service Control Manager and is never logged or put on a command line.
-	Password string
-	// HighestPrivileges runs the task with the account's highest privileges
-	// (ignored by services).
-	HighestPrivileges bool
 }
 
 // Status is what a launcher knows about itself.
 type Status struct {
 	Registered bool
-	// State is the launcher's own word: Ready, Running, Disabled for a task;
-	// Running, Stopped, StartPending... for a service.
+	// State is the Task Scheduler's word: Ready, Running, Disabled...
 	State   string
 	Running bool
 	// User is the account it runs as.
 	User string
+	// LogonType is the task's logon type. Anything but LogonInteractive (a task
+	// registered by an earlier version) cannot start a sandbox.
+	LogonType string
 	// LastRun is when it last started; zero when unknown or never.
 	LastRun time.Time
-	// LastResult describes how the last run ended: a Task Scheduler result code
-	// or a service exit code. Empty when unknown.
+	// LastResult describes how the last run ended, from the Task Scheduler result
+	// code. Empty when unknown.
 	LastResult string
 }
 
+// LogonInteractive is the only logon type that can start a sandbox: "run only
+// when the user is logged on".
+const LogonInteractive = "Interactive"
+
 // Launcher controls one registered launcher.
 type Launcher interface {
-	// Kind names it for messages: "Scheduled Task" or "Windows service".
+	// Kind names it for messages: "Scheduled Task".
 	Kind() string
 	// Register creates it. It fails if one is already registered.
 	Register(ctx context.Context, spec Spec) error
@@ -67,10 +69,10 @@ type Launcher interface {
 	Status(ctx context.Context) (Status, error)
 }
 
-// ServiceName is the name of both the task and the service.
-const ServiceName = "sbx-runner"
+// TaskName is the name of the task.
+const TaskName = "sbx-runner"
 
-// Description is the text shown for both.
+// Description is the text shown for the task.
 const Description = "Runs Forgejo Actions jobs in disposable Windows Sandboxes (sbx-runner run)."
 
 // ErrAlreadyRegistered is returned by Register when the name is taken.

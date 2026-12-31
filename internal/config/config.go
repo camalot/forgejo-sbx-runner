@@ -55,7 +55,7 @@ type ToolsConfig struct {
 }
 
 // LogConfig says where `run` writes its log besides standard error. A Scheduled
-// Task or service has no console, so it always sets File.
+// run has nobody watching it, so `schedule register` always sets File.
 type LogConfig struct {
 	// File is the log file. Empty means standard error only.
 	File string `mapstructure:"file"`
@@ -323,7 +323,7 @@ func (c Config) CredentialDir() string { return filepath.Join(c.DataDir, "creden
 // LogsDir is the default home of the log file written for unattended runs.
 func (c Config) LogsDir() string { return filepath.Join(c.DataDir, "logs") }
 
-// DefaultLogFile is the log file `schedule` and `service` configure.
+// DefaultLogFile is the log file `schedule register` configures.
 func (c Config) DefaultLogFile() string { return filepath.Join(c.LogsDir(), appLogName) }
 
 // HealthFile is where `run` records its state for `health`.

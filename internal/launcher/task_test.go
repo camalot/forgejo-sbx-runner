@@ -16,18 +16,16 @@ import (
 type fakePS struct {
 	mu      sync.Mutex
 	scripts []string
-	stdins  []string
 
 	status  []string // successive answers to the status script; the last repeats
 	failOn  string   // fail any script containing this text
 	failErr error
 }
 
-func (f *fakePS) run(_ context.Context, script, stdin string) (string, error) {
+func (f *fakePS) run(_ context.Context, script string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.scripts = append(f.scripts, script)
-	f.stdins = append(f.stdins, stdin)
 	if f.failOn != "" && strings.Contains(script, f.failOn) {
 		return "", f.failErr
 	}
@@ -54,13 +52,13 @@ func (f *fakePS) ran(substr string) bool {
 
 const (
 	notRegistered = `{"Registered":false}`
-	runningTask   = `{"Registered":true,"State":"Running","User":".\\sbx-runner","LastRun":"2026-12-16T08:00:00.0000000+00:00","LastResult":267009}`
+	runningTask   = `{"Registered":true,"State":"Running","User":".\\sbx-runner","LogonType":"Interactive","LastRun":"2026-12-16T08:00:00.0000000+00:00","LastResult":267009}`
 	readyTask     = `{"Registered":true,"State":"Ready","User":".\\sbx-runner","LastRun":"2026-12-16T08:00:00.0000000+00:00","LastResult":0}`
 	neverRanTask  = `{"Registered":true,"State":"Ready","User":".\\sbx-runner","LastRun":"1999-11-30T00:00:00.0000000+00:00","LastResult":267011}`
 )
 
 func newTask(f *fakePS) *Task {
-	return &Task{Name: "sbx-runner", PowerShell: f.run, PollEvery: time.Millisecond, Signal: func() error { return nil }}
+	return &Task{Name: "sbx-runner", PowerShell: f.run, PollEvery: time.Millisecond, StartWait: 20 * time.Millisecond, Signal: func() error { return nil }}
 }
 
 var spec = Spec{
@@ -69,55 +67,46 @@ var spec = Spec{
 	WorkDir:     `C:\ProgramData\sbx-runner`,
 	Description: "desc",
 	User:        `.\sbx-runner`,
-	Password:    "s3cret-pw",
 }
 
-func TestRegisterBuildsTheTaskFromTheDesign(t *testing.T) {
+func TestRegisterBuildsAnInteractiveLogonTask(t *testing.T) {
 	f := &fakePS{status: []string{notRegistered}}
 	if err := newTask(f).Register(context.Background(), spec); err != nil {
 		t.Fatal(err)
 	}
 	script := f.scripts[len(f.scripts)-1]
 	for _, want := range []string{
+		`$user = "$env:COMPUTERNAME\" + 'sbx-runner'`,
 		`-Execute 'C:\Program Files\sbx-runner\sbx-runner.exe'`,
 		`--config C:\ProgramData\sbx-runner\sbx-runner.yml run --log-file "C:\Logs\a b.log"`,
 		`-WorkingDirectory 'C:\ProgramData\sbx-runner'`,
-		"New-ScheduledTaskTrigger -AtStartup", "$boot.Delay = 'PT30S'",
-		`New-ScheduledTaskTrigger -AtLogOn -User '.\sbx-runner'`,
+		"New-ScheduledTaskTrigger -AtLogOn -User $user", "$logon.Delay = 'PT30S'",
+		"-UserId $user -LogonType Interactive -RunLevel Limited",
 		"-ExecutionTimeLimit ([TimeSpan]::Zero)", "-StartWhenAvailable", "-RestartCount 3",
 		"-RestartInterval (New-TimeSpan -Minutes 1)", "-MultipleInstances IgnoreNew",
-		`-User '.\sbx-runner' -Password $pw -RunLevel Limited`,
+		"-Trigger $logon -Principal $principal",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("script missing %q:\n%s", want, script)
 		}
 	}
-}
-
-func TestRegisterSendsThePasswordOnStdinOnly(t *testing.T) {
-	f := &fakePS{status: []string{notRegistered}}
-	if err := newTask(f).Register(context.Background(), spec); err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range f.scripts {
-		if strings.Contains(s, "s3cret-pw") {
-			t.Errorf("the password is in a script:\n%s", s)
+	// Nothing that needs a session-less logon or a stored password.
+	for _, unwanted := range []string{"-AtStartup", "-Password", "Highest"} {
+		if strings.Contains(script, unwanted) {
+			t.Errorf("script has %q:\n%s", unwanted, script)
 		}
 	}
-	if got := f.stdins[len(f.stdins)-1]; got != "s3cret-pw\n" {
-		t.Errorf("stdin = %q", got)
-	}
 }
 
-func TestRegisterHighestPrivileges(t *testing.T) {
-	f := &fakePS{status: []string{notRegistered}}
-	s := spec
-	s.HighestPrivileges = true
-	if err := newTask(f).Register(context.Background(), s); err != nil {
-		t.Fatal(err)
-	}
-	if !f.ran("-RunLevel Highest") {
-		t.Error("RunLevel Highest not requested")
+func TestUserExpr(t *testing.T) {
+	for in, want := range map[string]string{
+		`.\sbx-runner`:    `"$env:COMPUTERNAME\" + 'sbx-runner'`,
+		`HOST\sbx-runner`: `'HOST\sbx-runner'`,
+		`.\a'; calc #`:    `"$env:COMPUTERNAME\" + 'a''; calc #'`,
+	} {
+		if got := userExpr(in); got != want {
+			t.Errorf("userExpr(%q) = %s, want %s", in, got, want)
+		}
 	}
 }
 
@@ -132,23 +121,20 @@ func TestRegisterRefusesWhenTheTaskExists(t *testing.T) {
 	}
 }
 
-func TestRegisterErrorsNeverEchoThePassword(t *testing.T) {
-	f := &fakePS{status: []string{notRegistered}, failOn: "Register-ScheduledTask", failErr: errors.New("bad credentials s3cret-pw")}
-	err := newTask(f).Register(context.Background(), spec)
-	if err == nil || strings.Contains(err.Error(), "s3cret-pw") {
+func TestRegisterReportsAPowerShellFailure(t *testing.T) {
+	f := &fakePS{status: []string{notRegistered}, failOn: "Register-ScheduledTask", failErr: errors.New("access denied")}
+	if err := newTask(f).Register(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "access denied") {
 		t.Fatalf("err = %v", err)
 	}
 }
 
 func TestRegisterValidatesItsInput(t *testing.T) {
 	f := &fakePS{status: []string{notRegistered}}
-	noPassword := spec
-	noPassword.Password = ""
+	noUser := spec
+	noUser.User = " "
 	multiline := spec
 	multiline.Description = "a\nb"
-	badPassword := spec
-	badPassword.Password = "a\nb"
-	for name, s := range map[string]Spec{"no password": noPassword, "multi-line description": multiline, "multi-line password": badPassword} {
+	for name, s := range map[string]Spec{"no account": noUser, "multi-line description": multiline} {
 		if err := newTask(f).Register(context.Background(), s); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
@@ -198,7 +184,7 @@ func TestStatus(t *testing.T) {
 	}
 
 	st, err = newTask(&fakePS{status: []string{runningTask}}).Status(ctx)
-	if err != nil || !st.Registered || !st.Running || st.State != "Running" || st.User != `.\sbx-runner` ||
+	if err != nil || !st.Registered || !st.Running || st.State != "Running" || st.User != `.\sbx-runner` || st.LogonType != LogonInteractive ||
 		!st.LastRun.Equal(time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)) || !strings.Contains(st.LastResult, "running") {
 		t.Fatalf("running: %+v, %v", st, err)
 	}
@@ -223,7 +209,7 @@ func TestStatus(t *testing.T) {
 }
 
 func TestDescribeTaskResult(t *testing.T) {
-	if got := describeTaskResult(0x8007052E); !strings.Contains(got, "logon failure") || !strings.Contains(got, "0x8007052E") {
+	if got := describeTaskResult(0x80070005); !strings.Contains(got, "access denied") || !strings.Contains(got, "0x80070005") {
 		t.Errorf("got %q", got)
 	}
 	if got := describeTaskResult(0x12345678); got != "0x12345678" {
@@ -232,13 +218,21 @@ func TestDescribeTaskResult(t *testing.T) {
 }
 
 func TestStartAndUnregisterRunTheRightCmdlets(t *testing.T) {
-	f := &fakePS{status: []string{readyTask}}
+	f := &fakePS{status: []string{readyTask, runningTask}}
 	task := newTask(f)
 	if err := task.Start(context.Background()); err != nil || !f.ran("Start-ScheduledTask -TaskName 'sbx-runner'") {
 		t.Errorf("Start: %v, scripts %v", err, f.scripts)
 	}
 	if err := task.Unregister(context.Background()); err != nil || !f.ran("Unregister-ScheduledTask -TaskName 'sbx-runner' -Confirm:$false") {
 		t.Errorf("Unregister: %v, scripts %v", err, f.scripts)
+	}
+}
+
+func TestStartFailsWhenTheTaskNeverRuns(t *testing.T) {
+	// What an account that is not logged on looks like: accepted, then nothing.
+	err := newTask(&fakePS{status: []string{readyTask}}).Start(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "logged on") {
+		t.Fatalf("err = %v", err)
 	}
 }
 

@@ -1,5 +1,5 @@
-// Package logfile is a size-rotated log file. A Scheduled Task or service has no
-// console, so `run` writes its log here.
+// Package logfile is a size-rotated log file. Nobody watches the output of an
+// unattended run, so `run` writes its log here.
 package logfile
 
 import (

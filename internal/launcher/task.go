@@ -12,10 +12,8 @@ import (
 	"github.com/camalot/forgejo-sbx-runner/internal/instance"
 )
 
-// PowerShellFunc runs a script and returns its standard output. stdin is fed to
-// the script's standard input; the password travels that way so that it is not
-// on any command line.
-type PowerShellFunc func(ctx context.Context, script, stdin string) (string, error)
+// PowerShellFunc runs a script and returns its standard output.
+type PowerShellFunc func(ctx context.Context, script string) (string, error)
 
 // Task is the Scheduled Task launcher. It drives the ScheduledTasks PowerShell
 // module, which every supported Windows version has.
@@ -26,8 +24,10 @@ type Task struct {
 	PowerShell PowerShellFunc
 	// Signal asks `run` to stop gracefully. Nil uses the stop event.
 	Signal func() error
-	// PollEvery is how often Stop checks whether the task has ended. Default 2s.
+	// PollEvery is how often Start and Stop check the task's state. Default 2s.
 	PollEvery time.Duration
+	// StartWait is how long Start waits for the task to be running. Default 10s.
+	StartWait time.Duration
 }
 
 // NewTask returns a launcher for the task called name.
@@ -36,17 +36,23 @@ func NewTask(name string) *Task { return &Task{Name: name} }
 // Kind implements Launcher.
 func (t *Task) Kind() string { return "Scheduled Task" }
 
-func (t *Task) ps(ctx context.Context, script, stdin string) (string, error) {
+func (t *Task) ps(ctx context.Context, script string) (string, error) {
 	if t.PowerShell != nil {
-		return t.PowerShell(ctx, script, stdin)
+		return t.PowerShell(ctx, script)
 	}
-	return runPowerShell(ctx, script, stdin)
+	return runPowerShell(ctx, script)
 }
 
-func runPowerShell(ctx context.Context, script, stdin string) (string, error) {
+func (t *Task) pollEvery() time.Duration {
+	if t.PollEvery > 0 {
+		return t.PollEvery
+	}
+	return 2 * time.Second
+}
+
+func runPowerShell(ctx context.Context, script string) (string, error) {
 	// The script is built by this package from fixed text and quoted values.
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script) //nolint:gosec // G204: see above
-	cmd.Stdin = strings.NewReader(stdin)
 	out, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError
@@ -83,8 +89,17 @@ func checkPlain(name, s string) error {
 	return nil
 }
 
-// registerScript builds the script that creates the task. The password is read
-// from standard input. Settings follow DESIGN.md 15.5 and the F3 checklist.
+// userExpr returns the PowerShell expression for an account name. The Task
+// Scheduler does not take the .\name form, so it becomes COMPUTERNAME\name.
+func userExpr(user string) string {
+	if name, ok := strings.CutPrefix(user, `.\`); ok {
+		return `"$env:COMPUTERNAME\" + ` + psQuote(name)
+	}
+	return psQuote(user)
+}
+
+// registerScript builds the script that creates the task. Settings follow
+// DESIGN.md 15.5.
 func (t *Task) registerScript(s Spec) (string, error) {
 	for name, v := range map[string]string{"task name": t.Name, "executable": s.Exe, "arguments": CommandLine(s.Args),
 		"working directory": s.WorkDir, "description": s.Description, "user": s.User} {
@@ -92,39 +107,35 @@ func (t *Task) registerScript(s Spec) (string, error) {
 			return "", err
 		}
 	}
-	level := "Limited"
-	if s.HighestPrivileges {
-		level = "Highest"
-	}
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Stop'\n")
-	b.WriteString("$pw = [Console]::In.ReadLine()\n")
+	fmt.Fprintf(&b, "$user = %s\n", userExpr(s.User))
 	fmt.Fprintf(&b, "$action = New-ScheduledTaskAction -Execute %s -Argument %s", psQuote(s.Exe), psQuote(CommandLine(s.Args)))
 	if s.WorkDir != "" {
 		fmt.Fprintf(&b, " -WorkingDirectory %s", psQuote(s.WorkDir))
 	}
 	b.WriteString("\n")
-	// At startup, delayed so vmcompute and networking are up (F3), and at logon of the account.
-	b.WriteString("$boot = New-ScheduledTaskTrigger -AtStartup\n$boot.Delay = 'PT30S'\n")
-	fmt.Fprintf(&b, "$logon = New-ScheduledTaskTrigger -AtLogOn -User %s\n", psQuote(s.User))
+	// Only at the account's logon, delayed so vmcompute and networking are up
+	// when the logon is automatic at boot (F3). There is no boot trigger: with no
+	// session there is nothing that could start.
+	b.WriteString("$logon = New-ScheduledTaskTrigger -AtLogOn -User $user\n$logon.Delay = 'PT30S'\n")
+	// Interactive is "run only when the user is logged on": no password is stored.
+	// Limited because wsb fails from an elevated process.
+	b.WriteString("$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited\n")
 	// No time limit, start when available, restart 3 times a minute apart,
 	// never a second instance. Battery settings matter on a laptop host.
 	b.WriteString("$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable " +
 		"-RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew " +
 		"-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries\n")
-	// -User with -Password is "run whether the user is logged on or not", with the password stored.
-	fmt.Fprintf(&b, "Register-ScheduledTask -TaskName %s -Description %s -Action $action -Trigger @($boot, $logon) -Settings $settings "+
-		"-User %s -Password $pw -RunLevel %s | Out-Null\n", psQuote(t.Name), psQuote(s.Description), psQuote(s.User), level)
+	fmt.Fprintf(&b, "Register-ScheduledTask -TaskName %s -Description %s -Action $action -Trigger $logon -Principal $principal -Settings $settings | Out-Null\n",
+		psQuote(t.Name), psQuote(s.Description))
 	return b.String(), nil
 }
 
 // Register implements Launcher.
 func (t *Task) Register(ctx context.Context, s Spec) error {
-	if s.Password == "" {
-		return errors.New("a password is required")
-	}
-	if strings.ContainsAny(s.Password, "\r\n") {
-		return errors.New("the password must not contain line breaks")
+	if strings.TrimSpace(s.User) == "" {
+		return errors.New("an account is required")
 	}
 	st, err := t.Status(ctx)
 	if err != nil {
@@ -137,8 +148,8 @@ func (t *Task) Register(ctx context.Context, s Spec) error {
 	if err != nil {
 		return err
 	}
-	if _, err := t.ps(ctx, script, s.Password+"\n"); err != nil {
-		return fmt.Errorf("register the %s: %s", t.Kind(), strings.ReplaceAll(err.Error(), s.Password, "***"))
+	if _, err := t.ps(ctx, script); err != nil {
+		return fmt.Errorf("register the %s: %w", t.Kind(), err)
 	}
 	return nil
 }
@@ -148,20 +159,43 @@ func (t *Task) Unregister(ctx context.Context) error {
 	if err := checkPlain("task name", t.Name); err != nil {
 		return err
 	}
-	_, err := t.ps(ctx, fmt.Sprintf("$ErrorActionPreference = 'Stop'; Unregister-ScheduledTask -TaskName %s -Confirm:$false", psQuote(t.Name)), "")
+	_, err := t.ps(ctx, fmt.Sprintf("$ErrorActionPreference = 'Stop'; Unregister-ScheduledTask -TaskName %s -Confirm:$false", psQuote(t.Name)))
 	if err != nil {
 		return fmt.Errorf("unregister the %s: %w", t.Kind(), err)
 	}
 	return nil
 }
 
-// Start implements Launcher.
+// Start implements Launcher. The Task Scheduler accepts a start request for an
+// account that is not logged on and then does nothing, so Start waits to see the
+// task running.
 func (t *Task) Start(ctx context.Context) error {
-	_, err := t.ps(ctx, fmt.Sprintf("$ErrorActionPreference = 'Stop'; Start-ScheduledTask -TaskName %s", psQuote(t.Name)), "")
-	if err != nil {
+	if _, err := t.ps(ctx, fmt.Sprintf("$ErrorActionPreference = 'Stop'; Start-ScheduledTask -TaskName %s", psQuote(t.Name))); err != nil {
 		return fmt.Errorf("start the %s: %w", t.Kind(), err)
 	}
-	return nil
+	wait := t.StartWait
+	if wait <= 0 {
+		wait = 10 * time.Second
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		st, err := t.Status(ctx)
+		if err != nil {
+			return err
+		}
+		if st.Running {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the %s is not running after %s: it starts only while %s is logged on; "+
+				"if that account is logged on, `run` exited at once (see the log file)", t.Kind(), wait, st.User)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(t.pollEvery()):
+		}
+	}
 }
 
 // Stop implements Launcher. Ending a Scheduled Task terminates its process, which
@@ -185,10 +219,7 @@ func (t *Task) Stop(ctx context.Context, timeout time.Duration) (bool, error) {
 	}
 	switch err := signal(); {
 	case err == nil:
-		every := t.PollEvery
-		if every <= 0 {
-			every = 2 * time.Second
-		}
+		every := t.pollEvery()
 		deadline := time.Now().Add(timeout)
 		for time.Now().Before(deadline) {
 			select {
@@ -206,7 +237,7 @@ func (t *Task) Stop(ctx context.Context, timeout time.Duration) (bool, error) {
 		return false, fmt.Errorf("ask the runner to stop: %w", err)
 	}
 
-	if _, err := t.ps(ctx, fmt.Sprintf("$ErrorActionPreference = 'Stop'; Stop-ScheduledTask -TaskName %s", psQuote(t.Name)), ""); err != nil {
+	if _, err := t.ps(ctx, fmt.Sprintf("$ErrorActionPreference = 'Stop'; Stop-ScheduledTask -TaskName %s", psQuote(t.Name))); err != nil {
 		return true, fmt.Errorf("stop the %s: %w", t.Kind(), err)
 	}
 	return true, nil
@@ -217,6 +248,7 @@ type taskInfo struct {
 	Registered bool   `json:"Registered"`
 	State      string `json:"State"`
 	User       string `json:"User"`
+	LogonType  string `json:"LogonType"`
 	LastRun    string `json:"LastRun"`
 	LastResult int64  `json:"LastResult"`
 }
@@ -231,9 +263,9 @@ func (t *Task) Status(ctx context.Context) (Status, error) {
 		"$t = Get-ScheduledTask -TaskName " + n + " -ErrorAction SilentlyContinue\n" +
 		"if (-not $t) { '{\"Registered\":false}'; exit 0 }\n" +
 		"$i = Get-ScheduledTaskInfo -TaskName " + n + "\n" +
-		"[pscustomobject]@{ Registered = $true; State = [string]$t.State; User = [string]$t.Principal.UserId; " +
+		"[pscustomobject]@{ Registered = $true; State = [string]$t.State; User = [string]$t.Principal.UserId; LogonType = [string]$t.Principal.LogonType; " +
 		"LastRun = $i.LastRunTime.ToString('o'); LastResult = [int64]$i.LastTaskResult } | ConvertTo-Json -Compress"
-	out, err := t.ps(ctx, script, "")
+	out, err := t.ps(ctx, script)
 	if err != nil {
 		return Status{}, fmt.Errorf("read the %s: %w", t.Kind(), err)
 	}
@@ -244,7 +276,7 @@ func (t *Task) Status(ctx context.Context) (Status, error) {
 	if !info.Registered {
 		return Status{}, nil
 	}
-	st := Status{Registered: true, State: info.State, Running: info.State == "Running", User: info.User}
+	st := Status{Registered: true, State: info.State, Running: info.State == "Running", User: info.User, LogonType: info.LogonType}
 	// A task that never ran reports a date in 1999.
 	if when, err := time.Parse(time.RFC3339Nano, info.LastRun); err == nil && when.Year() >= 2000 {
 		st.LastRun = when
@@ -262,8 +294,7 @@ func describeTaskResult(code uint32) string {
 		0x00041303: "the task has not run yet",
 		0x00041306: "the task was terminated by the user",
 		0xC000013A: "the process was ended with Ctrl+C",
-		0x8007052E: "logon failure: the account name or password is wrong, or the account may not log on as a batch job",
-		0x80070569: "logon failure: the account has not been granted the logon type it needs (log on as a batch job)",
+		0x800710E0: "the request was refused: the account may not be logged on",
 		0x80070005: "access denied",
 		0x80070002: "the executable or a path was not found",
 	}

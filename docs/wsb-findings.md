@@ -5,8 +5,10 @@ result comes from a live command run from an interactive session, not from
 documentation. The driver in `internal/sandbox/wsb.go` is built on these
 results.
 
-Not covered here: headless operation from a Scheduled Task (DESIGN.md §10
-spike 1), SYSTEM ACLs on mapped folders (spike 9), and `one-job --wait`
+**`wsb` needs an interactive session.** See
+[No interactive session, no sandbox](#no-interactive-session-no-sandbox).
+
+Not covered here: SYSTEM ACLs on mapped folders (spike 9), and `one-job --wait`
 (spike 3).
 
 ## Start
@@ -65,9 +67,9 @@ wsb list failed (exit 2148734208): Status(StatusCode="Cancelled", Detail="", Deb
 
 Cause not established: the working theory is that the Windows Sandbox service is per-token and an elevated client cannot
 use it, but only the two outcomes above were seen. Consequences, all unverified beyond them: `wsb` should be run from a
-non-elevated prompt, `schedule register --highest-privileges` (run level Highest) probably makes the task fail the same
-way, and `register`/`start`, which need elevation, cannot check `wsb` themselves. To confirm, run `wsb list --raw` from
-both kinds of prompt, then register a task without `--highest-privileges` and see whether it can start a sandbox.
+non-elevated prompt, the Scheduled Task runs with run level Limited (the `--highest-privileges` option was removed on
+2026-12-29), and `schedule register`/`start`, which need elevation, cannot check `wsb` themselves. To confirm, run
+`wsb list --raw` from both kinds of prompt.
 
 ## Mapped folders
 
@@ -143,6 +145,18 @@ internet, so the open question about `Default` is resolved.
   size, because it reads the directory entry. A missing file gave `ErrNotExist`. So "exists" is visible even where the
   contents are not.
 
+## No interactive session, no sandbox
+
+**Determined 2026-12-29 (owner): `wsb` cannot be used without an interactive session.** `sbx-runner`
+is built on that:
+
+- the Scheduled Task uses logon type Interactive and triggers at logon only (DESIGN.md §15.5);
+- there is no Windows service, because a service runs in session 0 with a service logon;
+- the account has to stay logged on (setup.md step 10).
+
+The evidence is the 2026-12-24 observations below, from one host. A service logon was never tried
+directly; it is excluded because it is not an interactive session.
+
 ## Run from a Scheduled Task as a service account (observed 2026-12-24, one host)
 
 Two separate problems showed up on the first real host, with the Scheduled Task running as the local account
@@ -195,13 +209,13 @@ isolation, and the one early success from a batch logon is unexplained. The DCOM
 `Windows.Internal.Security.Isolation.VMOptions` (Local Activation denied, logged on each failed attempt) fit a
 batch-session activation failure but were not shown to be the cause.
 
-**Consequence:** this contradicts D2 in DESIGN.md ("no login session needed"). A task that must work needs an
-interactive logon type, which needs the account to have a logged-on session. How to provide one on a headless host
-(auto-logon, a kept session, another launcher) is undecided.
+**Consequence:** this contradicts D2 in DESIGN.md ("no login session needed"). The runner now runs
+only in the account's logged-on session (see above).
 
 ### Open
 
-- Whether a sandbox survives the session being locked or disconnected, as opposed to logged off.
+- Whether a sandbox starts and survives with the session locked or an RDP session disconnected, as opposed to
+  logged off. This matters for how a host keeps the account logged on.
 - Why the 4:56:52 start worked from the batch logon.
 - Whether a stale server can be told apart from an idle one without a refused start.
 

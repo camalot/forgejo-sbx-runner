@@ -117,7 +117,6 @@ func testApp(d *fakeDriver) *app {
 			c, cancel := context.WithCancel(ctx)
 			return c, cancel, nil
 		},
-		inService: func() bool { return false },
 	}
 }
 

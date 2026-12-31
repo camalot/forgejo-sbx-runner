@@ -1,12 +1,12 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"time"
@@ -24,81 +24,37 @@ var errNotElevated = errors.New("this needs an elevated prompt: run it from a te
 // teardown bound is 2 minutes, plus time for the exec to return.
 const stopTimeout = 4 * time.Minute
 
-// launcherKind describes one of the two launchers for the shared commands.
-type launcherKind struct {
-	use   string // the command name: schedule or service
-	short string
-	long  string
-	// pick returns this launcher and the other one.
-	pick func(a *app) (self, other launcher.Launcher)
-	// task is true for the Scheduled Task, which has the privilege-level option.
-	task bool
-	// after is printed once the launcher is registered.
-	after string
-}
-
 func newScheduleCommand(a *app) *cobra.Command {
-	return newLauncherCommand(a, launcherKind{
-		use:   "schedule",
-		short: "Run sbx-runner as a Scheduled Task (the default unattended launcher)",
-		long: "Register `" + appName + " run` as a Scheduled Task that runs as a dedicated local user whether or not that user\n" +
-			"is logged on. It starts at system startup (after 30 seconds) and at that user's logon, runs with no time\n" +
-			"limit, restarts 3 times a minute apart if it fails, and never starts a second instance. Every verb except\n" +
-			"status needs an elevated prompt.\n\n" +
-			"Not yet verified on a real host: whether `wsb` works headless from a task (DESIGN.md spike 1).",
-		pick: func(a *app) (launcher.Launcher, launcher.Launcher) {
-			task, service := a.taskAndService()
-			return task, service
-		},
-		task:  true,
-		after: "The task stores the account's password; changing the password means running `" + appName + " schedule unregister` and `register` again.",
-	})
-}
-
-func newServiceCommand(a *app) *cobra.Command {
-	return newLauncherCommand(a, launcherKind{
-		use:   "service",
-		short: "Run sbx-runner as a Windows service (the alternative launcher)",
-		long: "Register `" + appName + " run` as an automatic (delayed start) Windows service that logs on as a dedicated local\n" +
-			"user. It is restarted 3 times a minute apart if it fails, including when `run` exits with an error. A stop\n" +
-			"request finishes the current teardown first. Every verb except status needs an elevated prompt.\n\n" +
-			"The account needs the \"Log on as a service\" right (secpol.msc, Local Policies, User Rights Assignment);\n" +
-			appName + " does not grant it, and `service start` reports a logon failure if it is missing.\n\n" +
-			"Not yet verified on a real host: whether `wsb` works headless from a service (DESIGN.md spike 1). A\n" +
-			"LocalSystem service is reported to fail with `wsb start`, so use a user account.",
-		pick: func(a *app) (launcher.Launcher, launcher.Launcher) {
-			task, service := a.taskAndService()
-			return service, task
-		},
-		after: "The service needs the \"Log on as a service\" right for the account; `" + appName + " service start` reports a logon failure if it is missing.",
-	})
-}
-
-func newLauncherCommand(a *app, k launcherKind) *cobra.Command {
-	cmd := &cobra.Command{Use: k.use, Short: k.short, Long: k.long, Args: cobra.NoArgs}
-	cmd.AddCommand(k.registerCommand(a), k.unregisterCommand(a), k.startCommand(a), k.stopCommand(a), k.statusCommand(a))
+	cmd := &cobra.Command{
+		Use:   "schedule",
+		Short: "Run sbx-runner unattended as a Scheduled Task",
+		Long: "Register `" + appName + " run` as a Scheduled Task that runs in an account's interactive session: it starts when\n" +
+			"that account logs on (after 30 seconds) and only runs while the account stays logged on. It runs with no\n" +
+			"time limit and limited privileges, restarts 3 times a minute apart if it fails, and never starts a second\n" +
+			"instance. Every verb except status needs an elevated prompt.\n\n" +
+			"Windows Sandbox does not start without an interactive session, so there is no Windows service and no way\n" +
+			"to run with nobody logged on. For a host that must work after a reboot, keep the account logged on, for\n" +
+			"example with automatic logon (docs/setup.md).",
+		Args: cobra.NoArgs,
+	}
+	cmd.AddCommand(scheduleRegisterCommand(a), scheduleUnregisterCommand(a), scheduleStartCommand(a), scheduleStopCommand(a), scheduleStatusCommand(a))
 	return cmd
 }
 
-func (k launcherKind) registerCommand(a *app) *cobra.Command {
-	var (
-		user          string
-		passwordStdin bool
-		highest       bool
-	)
+func scheduleRegisterCommand(a *app) *cobra.Command {
+	var account string
 	cmd := &cobra.Command{
 		Use:   "register",
-		Short: "Register `run` to start unattended",
+		Short: "Register `run` to start when an account logs on",
 		Long: "Check that the host and the account are ready, then register `" + appName + " run --config <this config>`\n" +
-			"to run as --user. If a check fails nothing is registered, and every failed check is listed.\n\n" +
-			"The password is read without echo, or from standard input with --password-stdin. It goes to Windows,\n" +
-			"which stores it; " + appName + " does not keep it, log it or put it on a command line.\n\n" +
-			"Only one launcher may be registered: it refuses while the other one is. `" + appName + " run` also takes a\n" +
-			"host-wide lock, so a second copy started by hand exits instead of killing the first one's sandbox.\n\n" +
+			"to run as --user (default: the account running this command) while that account is logged on. If a check\n" +
+			"fails nothing is registered, and every failed check is listed. No password is asked for or stored.\n\n" +
+			"`" + appName + " run` takes a host-wide lock, so a second copy started by hand exits instead of killing the\n" +
+			"first one's sandbox.\n\n" +
 			"The API token, tool cache and Forgejo access belong to the account that ran `" + appName + " register`, so\n" +
 			"they are checked here only when you run this command as that account; otherwise run `" + appName + " doctor`\n" +
 			"as --user.",
-		Example: "  " + appName + " --config C:\\ProgramData\\sbx-runner\\sbx-runner.yml " + k.use + " register --user .\\sbx-runner",
+		Example: "  " + appName + " --config C:\\ProgramData\\sbx-runner\\sbx-runner.yml schedule register --user .\\sbx-runner",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := a.requireElevation(); err != nil {
@@ -107,123 +63,125 @@ func (k launcherKind) registerCommand(a *app) *cobra.Command {
 			if err := a.cfg.ValidateForRun(); err != nil {
 				return err
 			}
-			self, other := k.pick(a)
+			task := a.task()
 			ctx, out := cmd.Context(), cmd.OutOrStdout()
 
-			if st, err := other.Status(ctx); err != nil {
+			if st, err := task.Status(ctx); err != nil {
 				return err
 			} else if st.Registered {
-				return fmt.Errorf("the %s is already registered, and only one launcher may be: unregister it first (`%s %s unregister`)",
-					other.Kind(), appName, otherUse(k.use))
-			}
-			if st, err := self.Status(ctx); err != nil {
-				return err
-			} else if st.Registered {
-				return fmt.Errorf("the %s is already registered: `%s %s unregister` it first to change it", self.Kind(), appName, k.use)
+				return fmt.Errorf("the %s is already registered: `%s schedule unregister` it first to change it", task.Kind(), appName)
 			}
 
-			spec, err := a.launchSpec(user, highest && k.task)
+			if strings.TrimSpace(account) == "" {
+				current := currentUserName
+				if a.currentUser != nil {
+					current = a.currentUser
+				}
+				name, err := current()
+				if err != nil {
+					return fmt.Errorf("find the current account (or pass --user): %w", err)
+				}
+				account = name
+			}
+			spec, err := a.launchSpec(account)
 			if err != nil {
 				return err
 			}
-			if err := a.readiness(ctx, out, user, "registered", k.logonRight()); err != nil {
+			if err := a.readiness(ctx, out, account, "registered"); err != nil {
 				return err
 			}
-			if spec.Password, err = a.readPassword(cmd, passwordStdin, user); err != nil {
-				return err
-			}
-			if err := self.Register(ctx, spec); err != nil {
+			if err := task.Register(ctx, spec); err != nil {
 				return err
 			}
 
-			_, _ = fmt.Fprintf(out, "Registered the %s %q to run as %s.\n  Runs:     %s %s\n  Log file: %s\n", self.Kind(), launcher.ServiceName, user,
+			_, _ = fmt.Fprintf(out, "Registered the %s %q to run as %s.\n  Runs:     %s %s\n  Log file: %s\n", task.Kind(), launcher.TaskName, account,
 				spec.Exe, launcher.CommandLine(spec.Args), a.logFilePath())
-			_, _ = fmt.Fprintf(out, "%s\nStart it with `%s %s start`, then check it with `%s health`.\n", k.after, appName, k.use, appName)
+			_, _ = fmt.Fprintf(out, "It runs only while %s is logged on, and starts at that account's next logon.\n"+
+				"If the account is logged on now, `%s schedule start` starts it; check it with `%s health`.\n", account, appName, appName)
 			return nil
 		},
 	}
-	f := cmd.Flags()
-	f.StringVar(&user, "user", "", "the dedicated local account to run as, as .\\name or DOMAIN\\name (required)")
-	f.BoolVar(&passwordStdin, "password-stdin", false, "read the password from standard input instead of prompting")
-	if k.task {
-		f.BoolVar(&highest, "highest-privileges", false, "run the task with the account's highest privileges (only if `wsb` needs it; not yet verified)")
-	}
-	_ = cmd.MarkFlagRequired("user")
+	cmd.Flags().StringVar(&account, "user", "", "the account to run as, as .\\name or DOMAIN\\name (default: the current account)")
 	return cmd
 }
 
-// logonRight is the logon right the launcher's account needs.
-func (k launcherKind) logonRight() doctor.LogonRight {
-	if k.task {
-		return doctor.BatchLogon
+// checkLogonType refuses a task that cannot start a sandbox, such as one
+// registered with a stored password by an earlier version.
+func checkLogonType(st launcher.Status) error {
+	if st.LogonType == "" || st.LogonType == launcher.LogonInteractive {
+		return nil
 	}
-	return doctor.ServiceLogon
+	return fmt.Errorf("the task has logon type %s and Windows Sandbox cannot start without an interactive session: "+
+		"run `%s schedule unregister`, then `%s schedule register` again", st.LogonType, appName, appName)
 }
 
-func (k launcherKind) startCommand(a *app) *cobra.Command {
+func scheduleStartCommand(a *app) *cobra.Command {
 	return &cobra.Command{
 		Use:   "start",
 		Short: "Start it now",
-		Long: "Run the same readiness checks as `register`, then start it. A service waits to reach the Running state,\n" +
-			"so a wrong password or a failing preflight is reported here.",
+		Long: "Run the same readiness checks as `register`, then start the task and wait to see it running. The task's\n" +
+			"account has to be logged on.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := a.requireElevation(); err != nil {
 				return err
 			}
-			self, _ := k.pick(a)
+			task := a.task()
 			ctx, out := cmd.Context(), cmd.OutOrStdout()
-			st, err := self.Status(ctx)
+			st, err := task.Status(ctx)
 			if err != nil {
 				return err
 			}
 			if !st.Registered {
-				return fmt.Errorf("the %s is not registered: run `%s %s register --user ...` first", self.Kind(), appName, k.use)
+				return fmt.Errorf("the %s is not registered: run `%s schedule register` first", task.Kind(), appName)
+			}
+			if err := checkLogonType(st); err != nil {
+				return err
 			}
 			if st.Running {
-				_, _ = fmt.Fprintf(out, "The %s is already running.\n", self.Kind())
+				_, _ = fmt.Fprintf(out, "The %s is already running.\n", task.Kind())
 				return nil
 			}
-			if err := a.readiness(ctx, out, st.User, "started", k.logonRight()); err != nil {
+			if err := a.readiness(ctx, out, st.User, "started"); err != nil {
 				return err
 			}
-			if err := self.Start(ctx); err != nil {
+			if err := task.Start(ctx); err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintf(out, "Started the %s. Check it with `%s health`; the log is %s.\n", self.Kind(), appName, a.logFilePath())
+			_, _ = fmt.Fprintf(out, "Started the %s. Check it with `%s health`; the log is %s.\n", task.Kind(), appName, a.logFilePath())
 			return nil
 		},
 	}
 }
 
-func (k launcherKind) stopCommand(a *app) *cobra.Command {
+func scheduleStopCommand(a *app) *cobra.Command {
 	var timeout time.Duration
 	cmd := &cobra.Command{
 		Use:   "stop",
 		Short: "Stop it, after the current teardown",
 		Long: "Ask `run` to stop the way Ctrl+C does: it finishes tearing down the current sandbox and deletes its Forgejo\n" +
-			"runner first. Waits up to --timeout; a Scheduled Task still running after that is terminated (which can leave a\n" +
-			"sandbox behind; `" + appName + " cleanup` removes it), and a service is reported as still stopping.",
+			"runner first. Waits up to --timeout; a task still running after that is terminated, which can leave a\n" +
+			"sandbox behind (`" + appName + " cleanup` removes it).",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := a.requireElevation(); err != nil {
 				return err
 			}
-			self, _ := k.pick(a)
+			task := a.task()
 			ctx, out := cmd.Context(), cmd.OutOrStdout()
-			st, err := self.Status(ctx)
+			st, err := task.Status(ctx)
 			if err != nil {
 				return err
 			}
 			switch {
 			case !st.Registered:
-				return fmt.Errorf("the %s is not registered", self.Kind())
+				return fmt.Errorf("the %s is not registered", task.Kind())
 			case !st.Running:
-				_, _ = fmt.Fprintf(out, "The %s is not running.\n", self.Kind())
+				_, _ = fmt.Fprintf(out, "The %s is not running.\n", task.Kind())
 				return nil
 			}
-			_, _ = fmt.Fprintf(out, "Stopping the %s; waiting up to %s for the teardown...\n", self.Kind(), timeout)
-			forced, err := self.Stop(ctx, timeout)
+			_, _ = fmt.Fprintf(out, "Stopping the %s; waiting up to %s for the teardown...\n", task.Kind(), timeout)
+			forced, err := task.Stop(ctx, timeout)
 			if err != nil {
 				return err
 			}
@@ -231,7 +189,7 @@ func (k launcherKind) stopCommand(a *app) *cobra.Command {
 				_, _ = fmt.Fprintf(out, "The runner did not stop in time and was terminated. Run `%s cleanup` if a sandbox is left.\n", appName)
 				return nil
 			}
-			_, _ = fmt.Fprintf(out, "Stopped the %s.\n", self.Kind())
+			_, _ = fmt.Fprintf(out, "Stopped the %s.\n", task.Kind())
 			return nil
 		},
 	}
@@ -239,7 +197,7 @@ func (k launcherKind) stopCommand(a *app) *cobra.Command {
 	return cmd
 }
 
-func (k launcherKind) unregisterCommand(a *app) *cobra.Command {
+func scheduleUnregisterCommand(a *app) *cobra.Command {
 	var timeout time.Duration
 	cmd := &cobra.Command{
 		Use:   "unregister",
@@ -251,18 +209,18 @@ func (k launcherKind) unregisterCommand(a *app) *cobra.Command {
 			if err := a.requireElevation(); err != nil {
 				return err
 			}
-			self, _ := k.pick(a)
+			task := a.task()
 			ctx, out := cmd.Context(), cmd.OutOrStdout()
-			st, err := self.Status(ctx)
+			st, err := task.Status(ctx)
 			if err != nil {
 				return err
 			}
 			if !st.Registered {
-				return fmt.Errorf("the %s is not registered", self.Kind())
+				return fmt.Errorf("the %s is not registered", task.Kind())
 			}
 			if st.Running {
-				_, _ = fmt.Fprintf(out, "Stopping the %s first; waiting up to %s for the teardown...\n", self.Kind(), timeout)
-				forced, err := self.Stop(ctx, timeout)
+				_, _ = fmt.Fprintf(out, "Stopping the %s first; waiting up to %s for the teardown...\n", task.Kind(), timeout)
+				forced, err := task.Stop(ctx, timeout)
 				if err != nil {
 					return fmt.Errorf("%w (nothing was unregistered)", err)
 				}
@@ -270,10 +228,10 @@ func (k launcherKind) unregisterCommand(a *app) *cobra.Command {
 					_, _ = fmt.Fprintf(out, "It did not stop in time and was terminated; run `%s cleanup` if a sandbox is left.\n", appName)
 				}
 			}
-			if err := self.Unregister(ctx); err != nil {
+			if err := task.Unregister(ctx); err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintf(out, "Unregistered the %s.\n", self.Kind())
+			_, _ = fmt.Fprintf(out, "Unregistered the %s.\n", task.Kind())
 			return nil
 		},
 	}
@@ -281,7 +239,7 @@ func (k launcherKind) unregisterCommand(a *app) *cobra.Command {
 	return cmd
 }
 
-func (k launcherKind) statusCommand(a *app) *cobra.Command {
+func scheduleStatusCommand(a *app) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show whether it is registered, running and how it last ended",
@@ -289,17 +247,17 @@ func (k launcherKind) statusCommand(a *app) *cobra.Command {
 			"registered is reported, not an error. For whether the runner is working, use `" + appName + " health`.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			self, _ := k.pick(a)
-			st, err := self.Status(cmd.Context())
+			task := a.task()
+			st, err := task.Status(cmd.Context())
 			if err != nil {
 				return err
 			}
 			out := cmd.OutOrStdout()
 			if !st.Registered {
-				_, _ = fmt.Fprintf(out, "The %s %q is not registered. Register it with `%s %s register --user ...`.\n", self.Kind(), launcher.ServiceName, appName, k.use)
+				_, _ = fmt.Fprintf(out, "The %s %q is not registered. Register it with `%s schedule register`.\n", task.Kind(), launcher.TaskName, appName)
 				return nil
 			}
-			_, _ = fmt.Fprintf(out, "The %s %q is registered.\n", self.Kind(), launcher.ServiceName)
+			_, _ = fmt.Fprintf(out, "The %s %q is registered.\n", task.Kind(), launcher.TaskName)
 			_, _ = fmt.Fprintf(out, "%-12s%s\n%-12s%s\n", "State:", st.State, "Account:", st.User)
 			if !st.LastRun.IsZero() {
 				_, _ = fmt.Fprintf(out, "%-12s%s (%s ago)\n", "Last start:", st.LastRun.Local().Format("2006-01-02 15:04:05"), ago(time.Now(), st.LastRun))
@@ -307,16 +265,21 @@ func (k launcherKind) statusCommand(a *app) *cobra.Command {
 			if st.LastResult != "" {
 				_, _ = fmt.Fprintf(out, "%-12s%s\n", "Last result:", st.LastResult)
 			}
+			if err := checkLogonType(st); err != nil {
+				_, _ = fmt.Fprintf(out, "Warning: %v.\n", err)
+			}
 			return nil
 		},
 	}
 }
 
-func otherUse(use string) string {
-	if use == "schedule" {
-		return "service"
+// currentUserName is the running account as DOMAIN\name.
+func currentUserName() (string, error) {
+	u, err := user.Current()
+	if err != nil {
+		return "", err
 	}
-	return "schedule"
+	return u.Username, nil
 }
 
 // requireElevation fails unless this is an elevated prompt.
@@ -340,10 +303,7 @@ func (a *app) logFilePath() string {
 }
 
 // launchSpec builds what to run: this program, with this config file and a log file.
-func (a *app) launchSpec(user string, highest bool) (launcher.Spec, error) {
-	if strings.TrimSpace(user) == "" {
-		return launcher.Spec{}, errors.New("--user is required")
-	}
+func (a *app) launchSpec(account string) (launcher.Spec, error) {
 	if a.configFile == "" {
 		return launcher.Spec{}, fmt.Errorf("there is no config file to run from, and an unattended run needs one: create it with `%s config init`, then pass --config <path>", appName)
 	}
@@ -365,12 +325,11 @@ func (a *app) launchSpec(user string, highest bool) (launcher.Spec, error) {
 	}
 	args = append(args, "run", "--log-file", a.logFilePath())
 	return launcher.Spec{
-		Exe:               self,
-		Args:              args,
-		WorkDir:           a.cfg.DataDir,
-		Description:       launcher.Description,
-		User:              user,
-		HighestPrivileges: highest,
+		Exe:         self,
+		Args:        args,
+		WorkDir:     a.cfg.DataDir,
+		Description: launcher.Description,
+		User:        account,
 	}, nil
 }
 
@@ -388,10 +347,10 @@ func (a *app) ownSID() (string, error) {
 	return winacl.CurrentUserSID()
 }
 
-// readiness runs the checks that must pass before a launcher is registered or
+// readiness runs the checks that must pass before the task is registered or
 // started, prints every result, and fails if any check failed. verb is what
 // did not happen ("registered" or "started"), for the error message.
-func (a *app) readiness(ctx context.Context, out io.Writer, user, verb string, right doctor.LogonRight) error {
+func (a *app) readiness(ctx context.Context, out io.Writer, user, verb string) error {
 	cfg := a.cfg
 	env := a.doctorEnv(a.newDriver(cfg))
 
@@ -413,9 +372,8 @@ func (a *app) readiness(ctx context.Context, out io.Writer, user, verb string, r
 	}
 	checks = doctor.WithoutWSBRun(env, checks)
 	checks = append(checks, doctor.AccountChecks(env, user, a.sidOf, describe)...)
-	// These only ever warn: the rights policy and another account's files cannot
-	// always be read from here, and a wrong FAIL would block a working setup.
-	checks = append(checks, doctor.LogonRightCheck(env, user, a.sidOf, right))
+	// These only ever warn: another account's files cannot always be read from
+	// here, and a wrong FAIL would block a working setup.
 	if !ownAccount {
 		checks = append(checks, doctor.OtherAccountChecks(env, user)...)
 	}
@@ -431,29 +389,4 @@ func (a *app) readiness(ctx context.Context, out io.Writer, user, verb string, r
 		return fmt.Errorf("the host is not ready: fix the FAIL lines above; nothing was %s", verb)
 	}
 	return nil
-}
-
-// readPassword reads the account's password from standard input or a prompt.
-func (a *app) readPassword(cmd *cobra.Command, fromStdin bool, user string) (string, error) {
-	var pw string
-	if fromStdin {
-		line, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
-		if err != nil && (!errors.Is(err, io.EOF) || line == "") {
-			return "", fmt.Errorf("read the password from standard input: %w", err)
-		}
-		pw = strings.TrimRight(line, "\r\n")
-	} else {
-		prompt := promptConsolePassword
-		if a.promptPassword != nil {
-			prompt = a.promptPassword
-		}
-		var err error
-		if pw, err = prompt(cmd.ErrOrStderr(), "Password for "+user+": "); err != nil {
-			return "", err
-		}
-	}
-	if pw == "" {
-		return "", errors.New("the password is empty")
-	}
-	return pw, nil
 }

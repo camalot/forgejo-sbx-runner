@@ -90,9 +90,8 @@ timeouts:
   job: 3h
 
 log:
-  # Also write the log to this file, rotated. `schedule register` and `service register`
-  # pass --log-file <data_dir>\logs\sbx-runner.log (or this path) because a task or service
-  # has no console.
+  # Also write the log to this file, rotated. `schedule register` passes
+  # --log-file <data_dir>\logs\sbx-runner.log (or this path), so an unattended run keeps a log.
   # file: C:\ProgramData\sbx-runner\logs\sbx-runner.log
   max_size_mb: 10
   max_files: 5
@@ -195,9 +194,9 @@ or shell history. Run `register` as the same account that runs the supervisor.
 
 `run` always logs to standard error. `run --log-file <path>` (or `log.file`) also writes the log to a file that is
 rotated when it reaches `log.max_size_mb` megabytes: the old file becomes `<file>.1`, `.1` becomes `.2`, and so on,
-and `log.max_files` rotated files are kept (default 10 MB and 5 files). A Scheduled Task or service has no console, so
-`schedule register` and `service register` pass `--log-file` (`log.file` if set, otherwise
-`<data_dir>\logs\sbx-runner.log`); under the Service Control Manager the log goes to the file only. The log
+and `log.max_files` rotated files are kept (default 10 MB and 5 files). Nobody watches an unattended run, so
+`schedule register` passes `--log-file` (`log.file` if set, otherwise
+`<data_dir>\logs\sbx-runner.log`). The log
 contains no tokens, but it does contain the guest's output.
 
 While `run` is active it keeps `<data_dir>\health.json` current, and `sbx-runner health` reads it and exits non-zero

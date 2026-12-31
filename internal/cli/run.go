@@ -15,7 +15,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/camalot/forgejo-sbx-runner/internal/health"
-	"github.com/camalot/forgejo-sbx-runner/internal/launcher"
 	"github.com/camalot/forgejo-sbx-runner/internal/logfile"
 	"github.com/camalot/forgejo-sbx-runner/internal/metrics"
 	"github.com/camalot/forgejo-sbx-runner/internal/supervisor"
@@ -32,36 +31,28 @@ func newRunCommand(a *app) *cobra.Command {
 		Short: "Run jobs in disposable sandboxes until stopped",
 		Long: "Run the supervisor loop: for each cycle, create an ephemeral runner in Forgejo, boot a\n" +
 			"Windows Sandbox that runs one job, then destroy the sandbox. It runs until interrupted\n" +
-			"(Ctrl+C, a termination signal, `" + appName + " schedule stop` or a service stop), finishing the\n" +
+			"(Ctrl+C, a termination signal, `" + appName + " schedule stop`), finishing the\n" +
 			"teardown of the current cycle first.\n\n" +
 			"Only one run is allowed per host. If another is already active, this one says so and exits 0\n" +
-			"(so a Scheduled Task or service does not restart it).\n\n" +
+			"(so a Scheduled Task does not restart it).\n\n" +
 			"At startup it stops any sandbox left over from a crash and deletes leftover run directories,\n" +
 			"because Windows Sandbox allows one instance per host. That includes a sandbox started by hand;\n" +
 			"pass --no-cleanup to refuse instead. Run `" + appName + " register` first; it creates the default tools.yml and downloads the tools if they are missing.\n\n" +
 			"While it runs it keeps <data_dir>\\health.json current (read it with `" + appName + " health`) and, when\n" +
 			"health.listen is set, serves GET /healthz on that loopback address and, when metrics.listen is set, Prometheus metrics on GET /metrics. --log-file (or log.file) also\n" +
-			"writes the log to a size-rotated file; a Scheduled Task or service has no console, so\n" +
-			"`schedule register` and `service register` set it.",
+			"writes the log to a size-rotated file; `schedule register` sets it, so an unattended run keeps a log.\n\n" +
+			"Windows Sandbox needs an interactive session, so run this from a logged-on, non-elevated session.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			opts := runOptions{noCleanup: noCleanup, logFile: logFile}
 
-			if a.underServiceManager() {
-				// The Service Control Manager has no console: log to the file only, and
-				// let a stop request end the run the way Ctrl+C does.
-				opts.service = true
-				return a.serviceRunner()(launcher.ServiceName, func(svcCtx context.Context) error {
-					return runSupervisor(svcCtx, a, io.Discard, opts)
-				})
-			}
 			return runSupervisor(ctx, a, cmd.ErrOrStderr(), opts)
 		},
 	}
 	cmd.Flags().BoolVar(&noCleanup, "no-cleanup", false, "do not stop leftover sandboxes at startup; fail if one is running")
-	cmd.Flags().StringVar(&logFile, "log-file", "", "also write the log to this rotated file (default: log.file; the service uses <data_dir>\\logs\\sbx-runner.log)")
+	cmd.Flags().StringVar(&logFile, "log-file", "", "also write the log to this rotated file (default: log.file)")
 	return cmd
 }
 
@@ -69,7 +60,6 @@ func newRunCommand(a *app) *cobra.Command {
 type runOptions struct {
 	noCleanup bool
 	logFile   string // --log-file; overrides log.file
-	service   bool   // started by the Service Control Manager
 }
 
 // runSupervisor wires the backends together and runs the supervisor until ctx ends.
@@ -79,16 +69,13 @@ func runSupervisor(ctx context.Context, a *app, logOut io.Writer, opts runOption
 	if path == "" {
 		path = cfg.Log.File
 	}
-	if path == "" && opts.service {
-		path = cfg.DefaultLogFile()
-	}
 	log, closeLog, err := newRunLogger(logOut, a.logLevel, path, cfg.Log.MaxSizeMB, cfg.Log.MaxFiles)
 	if err != nil {
 		return err
 	}
 	defer closeLog()
 	if path != "" {
-		// Nobody reads stderr when there is no console, so a failure must reach the file.
+		// Nobody watches an unattended run, so a failure must reach the file.
 		defer func() {
 			if err != nil {
 				log.Error("run failed", "error", err)
@@ -240,8 +227,8 @@ func newRunLogger(w io.Writer, level, path string, maxSizeMB, maxFiles int) (*sl
 		if err != nil {
 			return nil, nil, err
 		}
-		// The file goes first: io.MultiWriter stops at the first error, and a
-		// service's standard error is not writable.
+		// The file goes first: io.MultiWriter stops at the first error, and
+		// standard error is not always writable.
 		w = io.MultiWriter(f, w)
 		closeLog = func() { _ = f.Close() }
 	}

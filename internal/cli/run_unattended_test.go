@@ -233,37 +233,6 @@ func TestRunFailsAtStartupWhenTheHealthPortIsTaken(t *testing.T) {
 	}
 }
 
-func TestRunUnderTheServiceManagerLogsToTheFileOnly(t *testing.T) {
-	f := newFakeForgejo(t)
-	cfg, data := writeConfig(t, f.URL)
-	readyHost(t, data, "good-token")
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	d := &fakeDriver{onExec: cancel}
-	a := testApp(d)
-	a.inService = func() bool { return true }
-	var serviceName string
-	a.runService = func(name string, run func(ctx context.Context) error) error {
-		serviceName = name
-		return run(ctx) // the SCM handler would supply a context that a stop request cancels
-	}
-	out, err := execute(t, ctx, a, "--config", cfg, "run")
-	if err != nil {
-		t.Fatalf("run: %v\n%s", err, out)
-	}
-	if serviceName != "sbx-runner" {
-		t.Errorf("service name = %q", serviceName)
-	}
-	if out != "" {
-		t.Errorf("a service has no console, but run wrote %q", out)
-	}
-	b, err := os.ReadFile(filepath.Join(data, "logs", "sbx-runner.log"))
-	if err != nil || !strings.Contains(string(b), "cycle finished") {
-		t.Errorf("default service log file: %v\n%s", err, b)
-	}
-}
-
 func TestRunServesMetricsOverHTTP(t *testing.T) {
 	f := newFakeForgejo(t)
 	cfg, data := writeConfig(t, f.URL)
